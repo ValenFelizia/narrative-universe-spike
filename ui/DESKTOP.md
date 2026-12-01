@@ -111,3 +111,34 @@ binary (`cargo build --locked --bin spike` and `cargo build --locked
 ui/scripts/webview2-authoring.mjs`, `webview2-codex.mjs`, `webview2-parity.mjs`,
 `webview2-connect.mjs`, `webview2-reveal.mjs`, and `webview2-context.mjs`
 sequentially from the repo root.
+
+## Narrative notes in Codex (PA-I8/KA3-A)
+
+Inside any loaded Codex entry, freeform **Notes** appear above **Facts**:
+
+- **Read & start notes:** Entities with no associated document show a quiet
+  empty state and **Start notes**, which atomically creates and attaches a new
+  empty document (initial title derived from the entity label if single-line
+  and `<= 1,024` UTF-8 bytes, otherwise `"Notes"`) and enters edit mode. The
+  created document is also visible in Write's **Documents** list; cancelling
+  later edits keeps the created document.
+- **Edit, save & mentions:** Choose **Edit notes** to edit the document title
+  (independent of the entity label) and prose in place with CodeMirror 6,
+  **Save notes** / `Ctrl+S` (saving only the active Codex note, never a hidden
+  Write draft), **Done**, and **Open in Write** (which provides a **Back to
+  \<Entity\>** return button in the top strip). Existing mentions stay visible
+  and preserved through Undo/Redo and D1 drop notices; `Ctrl+K` Connect
+  authoring stays in Write.
+- **Exclusive draft authority & bounds:** Editing notes on a different page
+  leaves an unsaved Write scene untouched. If the same document has unsaved
+  edits in Write, Codex blocks editing and offers **Switch to Write**. Clean
+  same-page handoffs release Write's editor and reload canonical state before
+  re-enabling Write edits. Multi-draft close and universe-switch guards stage
+  discards until all guards and target transitions succeed. Inline notes
+  enforce `1,024`-byte title, `2 MiB` body, `2,000` mention, and `3 MiB` wire
+  bounds without silent truncation and load independently of `entity_context`
+  limits.
+
+Native verification also includes `node ui/scripts/webview2-notes.mjs` (using
+`ui/scripts/webview2-harness.mjs`), with evidence in
+`docs/notes-acceptance.md`.

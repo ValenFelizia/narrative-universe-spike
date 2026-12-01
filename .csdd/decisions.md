@@ -295,3 +295,53 @@ accepted direction from implementation alone.
   live in memory only (no durable crash-recovery guarantee across process
   termination). Editing/deleting existing facts, canon mutation, archive/restore,
   KA3 notes, and inline Write authoring remain out of scope.
+
+## DEC-007 — PA-I8/KA3-A Narrative Notes, schema-v3 primary-page reuse, and exclusive PageId draft ownership
+
+- Status: accepted within authorized issue #55 (`PA-I8/KA3-A: Narrative notes —
+  in-place editing, atomic page association and draft coordination`); awaiting
+  independent review, CI, and Valen/Ari physical Windows acceptance.
+- Date: 2026-12-01
+- Context: Issue #55 approves KA3-A following the C0 decision on #54 so
+  worldbuilders can write freeform prose notes for Codex entities alongside
+  structured facts without schema, exchange, or dependency changes.
+- Decision:
+  1. Schema-v3 `Entity.page_id` reuse with honest existing/shared semantics:
+     `CodexEntitySummary` exposes validated `page_id` without bodies;
+     `Store::create_entity_page` atomically creates an empty revision-0 page and
+     sets `entities.page_id` inside one `IMMEDIATE` transaction only when
+     `page_id IS NULL` (rolling back with zero orphan pages on missing entity,
+     `EntityAlreadyHasPage`, `DuplicateId`, or orphan mentions). `Store::entity_page_notes`
+     reads exact sharing counts (`linked_entity_count` and up to 5 bounded
+     co-linked examples) and prechecks title (`<= 1,024` UTF-8 bytes), body
+     (`<= 2 MiB`), and mention count (`<= 2,000`) before materializing
+     oversized payloads (`NotesPageData::TooLarge`). `Store::probe_entity_page`
+     performs bounded scalar/PK probes without materializing page bodies or
+     mentions for session-fenced creation reconciliation.
+  2. Bounded inline read/write bridge parity without narrowing Write:
+     `read_entity_notes`, `create_entity_notes`, `reconcile_entity_notes_create`
+     (sharing `ActiveUniverse.cancelled_ops` fencing), and `save_entity_notes`
+     (reusing `save_to_store_with_policy` + canonical mention reducer with a
+     conservative `MAX_NOTES_PAGE_WIRE_BYTES = 3 MiB - 64 KiB` write boundary)
+     guarantee Codex-authored notes cannot exceed their own read contract while
+     leaving generic `save_page` for Write untouched.
+  3. Prose-first inline Codex editing with exclusive `PageId` draft ownership:
+     Notes render in reading mode above `Facts` with dotted mention underlines,
+     shared-document notices, and explicit `Start notes` / `Edit notes` / `Save
+     notes` / `Done` / `Open in Write`. Dirty Write on Page A + Codex notes on
+     Page B coexist safely; dirty Write on Page A blocks Codex edit on Page A
+     with `Switch to Write`; clean Write on Page A actually destroys its live
+     `EditorView` and `SaveState` before Codex acquires authority, reloading
+     canonical state on return (or staying read-only with retry on reload
+     failure). Multi-draft leave, close, and universe-switch guards stage
+     discard decisions until all required guards and target transitions commit.
+- Rationale: Reusing schema-v3 `Entity.page_id` avoids a v4 migration and
+  keeps one canonical `Page` aggregate across Write and Codex. Enforcing
+  exclusive `PageId` authority and staged multi-draft discards eliminates
+  competing live drafts and premature draft loss without refactoring Write's
+  reducer.
+- Consequences: `SCHEMA_VERSION` and `FORMAT_VERSION` remain `3`; no new
+  dependencies are added. Notes pages appear in Write's `Documents` list.
+  Connect authoring (`Ctrl+K` Link/Unlink/Reveal) inside Codex notes,
+  detach/reassign/delete, separate primary-vs-notes pages on one entity, and
+  durable crash recovery remain out of scope for KA3-A.

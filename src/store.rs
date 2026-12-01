@@ -112,15 +112,76 @@ pub struct EntitySummary {
     pub primary_page_title: Option<String>,
 }
 
+/// Hard bounds for inline Codex narrative notes reads and Codex-authored saves.
+pub const MAX_NOTES_TITLE_BYTES: usize = 1_024;
+pub const MAX_NOTES_BODY_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_NOTES_MENTIONS: usize = 2_000;
+pub const MAX_NOTES_WIRE_BYTES: usize = 3 * 1024 * 1024;
+pub const MAX_NOTES_SHARED_EXAMPLES: usize = 5;
+
 /// One entity for the Codex library: identity, label, optional custom type
-/// identity and label, and optional read-only primary document title.
+/// identity and label, and optional associated primary page identity and title.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CodexEntitySummary {
     pub id: EntityId,
     pub label: String,
     pub type_id: Option<TypeId>,
     pub type_label: Option<String>,
+    pub page_id: Option<PageId>,
     pub primary_page_title: Option<String>,
+}
+
+/// Bounded identity/label example of another entity sharing the same page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SharedEntityExample {
+    pub id: EntityId,
+    pub label: String,
+}
+
+/// Page payload returned by [`Store::entity_page_notes`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NotesPageData {
+    /// The entity has no associated page (`page_id` is `None`).
+    None,
+    /// Full validated page aggregate within inline notes bounds.
+    Loaded(PageDocument),
+    /// The associated page exists and passed scalar integrity checks, but
+    /// exceeds inline notes bounds (body, title, or mention count) and was not
+    /// materialized.
+    TooLarge,
+}
+
+/// Consistent point-in-time snapshot of an entity's associated document notes,
+/// independent of [`Store::entity_context`] bounds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EntityPageNotes {
+    pub entity_id: EntityId,
+    pub page_id: Option<PageId>,
+    pub linked_entity_count: usize,
+    pub shared_with: Vec<SharedEntityExample>,
+    pub page: NotesPageData,
+}
+
+/// Bounded scalar metadata probe for one page during creation reconciliation.
+/// Never materializes the page body or mention list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PageStateProbe {
+    pub id: PageId,
+    pub revision: PageRevision,
+    pub body_is_empty: bool,
+    pub mention_count: usize,
+    /// Populated only when `revision == PageRevision::ZERO` and the stored
+    /// title fits within `MAX_NOTES_TITLE_BYTES`.
+    pub title_if_initial: Option<String>,
+}
+
+/// Bounded primary-key snapshot probe of an entity's page association and
+/// target page metadata for creation reconciliation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EntityPageProbe {
+    pub entity_exists: bool,
+    pub entity_page_id: Option<PageId>,
+    pub page: Option<PageStateProbe>,
 }
 
 /// Consistent point-in-time snapshot of all custom types and entities for Codex.
@@ -731,6 +792,76 @@ impl Store {
                 required_assertion(tx, &ass_id)?,
             ))
         })
+    }
+
+    /// Atomically creates a new empty page and attaches it as the entity's
+    /// primary page (`entities.page_id`) inside one `IMMEDIATE` transaction.
+    ///
+    /// Fails closed without inserting any page if the entity is missing,
+    /// already has a `page_id`, the target `page.id` already exists or has
+    /// orphan mentions, or the conditional `UPDATE` does not affect one row.
+    pub fn create_entity_page(&mut self, entity_id: &EntityId, page: Page) -> Result<PageDocument> {
+        let page_id = page.id.clone();
+        self.write(|tx| {
+            let entity = required_entity(tx, entity_id)?;
+            if entity.page_id.is_some() {
+                return Err(Error::validation(
+                    ValidationReason::EntityAlreadyHasPage,
+                    "page_id",
+                    Some(entity_id.as_str()),
+                ));
+            }
+            insert_page(tx, &page)?;
+            let updated = tx
+                .execute(
+                    "UPDATE entities SET page_id = ?1 WHERE id = ?2 AND page_id IS NULL",
+                    params![page_id.as_str(), entity_id.as_str()],
+                )
+                .map_err(|err| map_sql("attach entity page", err))?;
+            if updated != 1 {
+                return Err(Error::validation(
+                    ValidationReason::EntityAlreadyHasPage,
+                    "page_id",
+                    Some(entity_id.as_str()),
+                ));
+            }
+            require_page_aggregate(tx, &page_id)
+        })
+    }
+
+    /// Reads an entity's associated document notes in one deferred SQLite read
+    /// snapshot, independent of [`Store::entity_context`] limits.
+    ///
+    /// Prechecks page title/body byte lengths and mention count before
+    /// materializing oversized payloads, returning [`NotesPageData::TooLarge`]
+    /// without silent truncation while still reporting exact sharing metadata.
+    pub fn entity_page_notes(&self, entity_id: &EntityId) -> Result<EntityPageNotes> {
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|err| map_sql("begin entity notes", err))?;
+        let notes = read_entity_page_notes(&tx, entity_id)?;
+        tx.commit()
+            .map_err(|err| map_sql("commit entity notes", err))?;
+        Ok(notes)
+    }
+
+    /// Bounded primary-key snapshot probe of an entity's `page_id` association
+    /// and target page scalar metadata for creation reconciliation. Never
+    /// materializes page bodies or mention lists.
+    pub fn probe_entity_page(
+        &self,
+        entity_id: &EntityId,
+        page_id: &PageId,
+    ) -> Result<EntityPageProbe> {
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|err| map_sql("begin entity page probe", err))?;
+        let probe = read_entity_page_probe(&tx, entity_id, page_id)?;
+        tx.commit()
+            .map_err(|err| map_sql("commit entity page probe", err))?;
+        Ok(probe)
     }
 
     /// Reads an optional definition and/or assertion by primary key inside one
@@ -2881,10 +3012,263 @@ fn read_codex_entity_index(conn: &Connection) -> Result<Vec<CodexEntitySummary>>
             label,
             type_id,
             type_label,
+            page_id,
             primary_page_title,
         });
     }
     Ok(entities)
+}
+
+fn read_entity_page_link_row(
+    conn: &Connection,
+    entity_id: &EntityId,
+) -> Result<Option<Option<PageId>>> {
+    let mut statement = conn
+        .prepare_cached("SELECT id, typeof(label), type_id, page_id FROM entities WHERE id = ?1")
+        .map_err(|err| map_sql("prepare entity page link", err))?;
+    let mut rows = statement
+        .query([entity_id.as_str()])
+        .map_err(|err| map_sql("read entity page link", err))?;
+    let Some(row) = rows
+        .next()
+        .map_err(|err| map_sql("read entity page link", err))?
+    else {
+        return Ok(None);
+    };
+    let stored_id = read_bounded_id(row, 0, "entity", EntityId::parse)?;
+    if stored_id != *entity_id {
+        return Err(Error::Storage {
+            message: "mismatched entity id".to_string(),
+        });
+    }
+    let label_type = read_stored_text_str(row, 1, "entity label")?;
+    if label_type != "text" {
+        return Err(Error::Storage {
+            message: "invalid entity label".to_string(),
+        });
+    }
+    let _type_id = read_bounded_opt_id(row, 2, "entity type", TypeId::parse)?;
+    let page_id = read_bounded_opt_id(row, 3, "entity page", PageId::parse)?;
+    Ok(Some(page_id))
+}
+
+struct PageScalarMetadata {
+    id: PageId,
+    title_bytes: usize,
+    body_bytes: usize,
+    revision: PageRevision,
+    mention_count: usize,
+}
+
+fn read_page_scalar_metadata(
+    conn: &Connection,
+    page_id: &PageId,
+) -> Result<Option<PageScalarMetadata>> {
+    let mut statement = conn
+        .prepare_cached(
+            "SELECT id, typeof(title), length(CAST(title AS BLOB)),
+                    typeof(body), length(CAST(body AS BLOB)),
+                    typeof(revision), revision
+             FROM pages WHERE id = ?1",
+        )
+        .map_err(|err| map_sql("prepare page metadata", err))?;
+    let mut rows = statement
+        .query([page_id.as_str()])
+        .map_err(|err| map_sql("read page metadata", err))?;
+    let Some(row) = rows
+        .next()
+        .map_err(|err| map_sql("read page metadata", err))?
+    else {
+        return Ok(None);
+    };
+    let stored_id = read_bounded_id(row, 0, "page", PageId::parse)?;
+    if stored_id != *page_id {
+        return Err(Error::Storage {
+            message: "mismatched page id".to_string(),
+        });
+    }
+    if read_stored_text_str(row, 1, "page title")? != "text" {
+        return Err(Error::Storage {
+            message: "invalid page title".to_string(),
+        });
+    }
+    let title_bytes_raw: i64 = row
+        .get(2)
+        .map_err(|err| map_sql("page title length", err))?;
+    let title_bytes = usize::try_from(title_bytes_raw).map_err(|_| Error::Storage {
+        message: "invalid page title length".to_string(),
+    })?;
+    if read_stored_text_str(row, 3, "page body")? != "text" {
+        return Err(Error::Storage {
+            message: "invalid page body".to_string(),
+        });
+    }
+    let body_bytes_raw: i64 = row.get(4).map_err(|err| map_sql("page body length", err))?;
+    let body_bytes = usize::try_from(body_bytes_raw).map_err(|_| Error::Storage {
+        message: "invalid page body length".to_string(),
+    })?;
+    if read_stored_text_str(row, 5, "page revision")? != "integer" {
+        return Err(Error::Storage {
+            message: "invalid page revision".to_string(),
+        });
+    }
+    let raw_revision: i64 = row.get(6).map_err(|err| map_sql("page revision", err))?;
+    let revision = PageRevision::new(raw_revision)?;
+    let mention_count_raw: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM mentions WHERE page_id = ?1",
+            [page_id.as_str()],
+            |r| r.get(0),
+        )
+        .map_err(|err| map_sql("count page mentions", err))?;
+    let mention_count = usize::try_from(mention_count_raw).map_err(|_| Error::Storage {
+        message: "invalid mention count".to_string(),
+    })?;
+    Ok(Some(PageScalarMetadata {
+        id: stored_id,
+        title_bytes,
+        body_bytes,
+        revision,
+        mention_count,
+    }))
+}
+
+fn read_entity_page_notes(conn: &Connection, entity_id: &EntityId) -> Result<EntityPageNotes> {
+    let Some(page_id) = read_entity_page_link_row(conn, entity_id)? else {
+        return Err(Error::validation(
+            ValidationReason::NotFound,
+            "entity_id",
+            Some(entity_id.as_str()),
+        ));
+    };
+    let Some(pid) = page_id else {
+        return Ok(EntityPageNotes {
+            entity_id: entity_id.clone(),
+            page_id: None,
+            linked_entity_count: 0,
+            shared_with: Vec::new(),
+            page: NotesPageData::None,
+        });
+    };
+
+    let linked_count_raw: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM entities WHERE page_id = ?1",
+            [pid.as_str()],
+            |row| row.get(0),
+        )
+        .map_err(|err| map_sql("count linked entities", err))?;
+    let linked_entity_count = usize::try_from(linked_count_raw).map_err(|_| Error::Storage {
+        message: "invalid linked entity count".to_string(),
+    })?;
+
+    let mut shared_stmt = conn
+        .prepare_cached(
+            "SELECT id, typeof(label),
+                    CASE WHEN typeof(label) = 'text' AND length(CAST(label AS BLOB)) <= ?3
+                         THEN label ELSE NULL END
+             FROM entities
+             WHERE page_id = ?1 AND id != ?2
+             ORDER BY label COLLATE BINARY, id COLLATE BINARY
+             LIMIT ?4",
+        )
+        .map_err(|err| map_sql("prepare shared entities", err))?;
+    let mut shared_rows = shared_stmt
+        .query(params![
+            pid.as_str(),
+            entity_id.as_str(),
+            MAX_NOTES_TITLE_BYTES as i64,
+            MAX_NOTES_SHARED_EXAMPLES as i64
+        ])
+        .map_err(|err| map_sql("read shared entities", err))?;
+    let mut shared_with = Vec::new();
+    while let Some(row) = shared_rows
+        .next()
+        .map_err(|err| map_sql("read shared entities", err))?
+    {
+        let other_id = read_bounded_id(row, 0, "entity", EntityId::parse)?;
+        if read_stored_text_str(row, 1, "entity label")? != "text" {
+            return Err(Error::Storage {
+                message: "invalid entity label".to_string(),
+            });
+        }
+        let opt_label: Option<String> = row.get(2).map_err(|err| map_sql("entity label", err))?;
+        if let Some(label) = opt_label {
+            shared_with.push(SharedEntityExample {
+                id: other_id,
+                label,
+            });
+        }
+    }
+
+    let Some(meta) = read_page_scalar_metadata(conn, &pid)? else {
+        return Err(Error::Storage {
+            message: "dangling page reference".to_string(),
+        });
+    };
+    if meta.title_bytes > MAX_NOTES_TITLE_BYTES
+        || meta.body_bytes > MAX_NOTES_BODY_BYTES
+        || meta.mention_count > MAX_NOTES_MENTIONS
+    {
+        return Ok(EntityPageNotes {
+            entity_id: entity_id.clone(),
+            page_id: Some(pid),
+            linked_entity_count,
+            shared_with,
+            page: NotesPageData::TooLarge,
+        });
+    }
+
+    let document = require_page_aggregate(conn, &pid)?;
+    Ok(EntityPageNotes {
+        entity_id: entity_id.clone(),
+        page_id: Some(pid),
+        linked_entity_count,
+        shared_with,
+        page: NotesPageData::Loaded(document),
+    })
+}
+
+fn read_entity_page_probe(
+    conn: &Connection,
+    entity_id: &EntityId,
+    page_id: &PageId,
+) -> Result<EntityPageProbe> {
+    let (entity_exists, entity_page_id) = match read_entity_page_link_row(conn, entity_id)? {
+        Some(link) => (true, link),
+        None => (false, None),
+    };
+    let page = match read_page_scalar_metadata(conn, page_id)? {
+        None => None,
+        Some(meta) => {
+            let title_if_initial = if meta.revision == PageRevision::ZERO
+                && meta.title_bytes <= MAX_NOTES_TITLE_BYTES
+            {
+                let title: String = conn
+                    .query_row(
+                        "SELECT title FROM pages WHERE id = ?1",
+                        [page_id.as_str()],
+                        |row| row.get(0),
+                    )
+                    .map_err(|err| map_sql("read initial page title", err))?;
+                Some(title)
+            } else {
+                None
+            };
+            Some(PageStateProbe {
+                id: meta.id,
+                revision: meta.revision,
+                body_is_empty: meta.body_bytes == 0,
+                mention_count: meta.mention_count,
+                title_if_initial,
+            })
+        }
+    };
+    Ok(EntityPageProbe {
+        entity_exists,
+        entity_page_id,
+        page,
+    })
 }
 
 fn read_bounded_flag(row: &rusqlite::Row<'_>, idx: usize, field: &str) -> Result<bool> {

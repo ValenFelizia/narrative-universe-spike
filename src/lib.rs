@@ -21,10 +21,12 @@ pub use model::{
 };
 pub use store::{
     CodexEntitySummary, CodexIndex, ContextClaim, ContextIncomingGroup, ContextOutgoingGroup,
-    Counts, EntityContext, EntityReveal, EntitySummary, ImportOutcome, KnowledgeRecordProbe,
-    MentionOccurrence, PageDocument, PageEdit, PageSnapshot, PageSummary, PossibleIncompatibility,
-    RevealClaim, Snapshot, Store, MAX_CONTEXT_BYTES, MAX_CONTEXT_GROUPS,
-    MAX_CONTEXT_UNIQUE_ASSERTIONS,
+    Counts, EntityContext, EntityPageNotes, EntityPageProbe, EntityReveal, EntitySummary,
+    ImportOutcome, KnowledgeRecordProbe, MentionOccurrence, NotesPageData, PageDocument, PageEdit,
+    PageSnapshot, PageStateProbe, PageSummary, PossibleIncompatibility, RevealClaim,
+    SharedEntityExample, Snapshot, Store, MAX_CONTEXT_BYTES, MAX_CONTEXT_GROUPS,
+    MAX_CONTEXT_UNIQUE_ASSERTIONS, MAX_NOTES_BODY_BYTES, MAX_NOTES_MENTIONS,
+    MAX_NOTES_SHARED_EXAMPLES, MAX_NOTES_TITLE_BYTES, MAX_NOTES_WIRE_BYTES,
 };
 
 /// The storage schema this build creates, reads and verifies.

@@ -106,6 +106,7 @@ fn codex_index_reads_empty_types_and_entities_in_binary_order_and_persists_reope
                 label: "Ashfall Bell".to_string(),
                 type_id: None,
                 type_label: None,
+                page_id: None,
                 primary_page_title: None,
             },
             CodexEntitySummary {
@@ -113,6 +114,7 @@ fn codex_index_reads_empty_types_and_entities_in_binary_order_and_persists_reope
                 label: "Mara Vey".to_string(),
                 type_id: Some(TypeId::parse(TYPE_HOUSE_A).unwrap()),
                 type_label: Some("House".to_string()),
+                page_id: Some(PageId::parse(PAGE_A).unwrap()),
                 primary_page_title: Some("Red Harbor Ledger".to_string()),
             },
             CodexEntitySummary {
@@ -120,6 +122,7 @@ fn codex_index_reads_empty_types_and_entities_in_binary_order_and_persists_reope
                 label: "Mara Vey".to_string(),
                 type_id: Some(TypeId::parse(TYPE_HOUSE_B).unwrap()),
                 type_label: Some("House".to_string()),
+                page_id: None,
                 primary_page_title: None,
             },
             CodexEntitySummary {
@@ -127,6 +130,7 @@ fn codex_index_reads_empty_types_and_entities_in_binary_order_and_persists_reope
                 label: "\u{c9}lan".to_string(),
                 type_id: None,
                 type_label: None,
+                page_id: Some(PageId::parse(PAGE_A).unwrap()),
                 primary_page_title: Some("Red Harbor Ledger".to_string()),
             },
         ],

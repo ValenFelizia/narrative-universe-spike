@@ -1414,3 +1414,475 @@ test("KA2-A review regressions: persistent notices, duplicate property disambigu
   assert.deepEqual(closeWindowTokens, ["close-leave"]);
   ui.close();
 });
+
+test("KA3-A: Start notes, edit title/body, Ctrl+S routing, shared/legacy mentions, D1 drop+Undo, and independent facts", async () => {
+  const ENT_NEW = "55555555-5555-4555-8555-555555555561";
+  const ENT_SCENE = "55555555-5555-4555-8555-555555555562";
+  const ENT_SHARED = "55555555-5555-4555-8555-555555555563";
+  const PAGE_WRITE = "66666666-6666-4666-8666-666666666601";
+  const PAGE_SCENE = "66666666-6666-4666-8666-666666666602";
+  const PAGE_SHARED = "66666666-6666-4666-8666-666666666603";
+  const MENTION_ID = "77777777-7777-4777-8777-777777777701";
+
+  const pages = new Map<
+    string,
+    { id: string; title: string; body: string; revision: number; mentions: { id: string; entityId: string; startUtf16: number; endUtf16: number }[] }
+  >([
+    [PAGE_WRITE, { id: PAGE_WRITE, title: "A Scene One", body: "Opening line.", revision: 0, mentions: [] }],
+    [
+      PAGE_SCENE,
+      {
+        id: PAGE_SCENE,
+        title: "Night at the ford",
+        body: "Mara Vey crossed.",
+        revision: 2,
+        mentions: [{ id: MENTION_ID, entityId: ENT_SCENE, startUtf16: 0, endUtf16: 8 }],
+      },
+    ],
+    [PAGE_SHARED, { id: PAGE_SHARED, title: "Atlas", body: "Shared atlas text.", revision: 0, mentions: [] }],
+  ]);
+
+  const entities = [
+    { id: ENT_NEW, label: "Corin Hale", typeId: null, typeLabel: null, pageId: null as string | null, primaryPageTitle: null as string | null },
+    { id: ENT_SCENE, label: "Mara Vey", typeId: null, typeLabel: null, pageId: PAGE_SCENE, primaryPageTitle: "Night at the ford" },
+    { id: ENT_SHARED, label: "Valdoria", typeId: null, typeLabel: null, pageId: PAGE_SHARED, primaryPageTitle: "Atlas" },
+  ];
+
+  const writeSaves: string[] = [];
+  const notesSaves: string[] = [];
+
+  const ui = setup(async (cmd, args) => {
+    if (cmd === "page_index") {
+      return [...pages.values()].map(p => ({ id: p.id, title: p.title }));
+    }
+    if (cmd === "read_page") {
+      return { ...pages.get(String(args!.pageId))! };
+    }
+    if (cmd === "codex_index") {
+      return { types: [], entities: entities.map(e => ({ ...e })) };
+    }
+    if (cmd === "entity_context") {
+      const id = String(args!.entityId);
+      // Simulate context_too_large on ENT_NEW to verify notes independence!
+      if (id === ENT_NEW) throw { kind: "context_too_large" };
+      const e = entities.find(x => x.id === id)!;
+      return {
+        entity: { id: e.id, label: e.label },
+        typeLabel: null,
+        outgoingGroups: [],
+        incomingGroups: [],
+        archivedOutgoingGroups: [],
+        archivedIncomingGroups: [],
+      };
+    }
+    if (cmd === "read_entity_notes") {
+      const id = String(args!.entityId);
+      const e = entities.find(x => x.id === id)!;
+      if (!e.pageId) {
+        return { entityId: id, pageId: null, linkedEntityCount: 0, sharedWith: [], page: null, tooLarge: false };
+      }
+      const p = pages.get(e.pageId)!;
+      const isShared = e.pageId === PAGE_SHARED;
+      return {
+        entityId: id,
+        pageId: e.pageId,
+        linkedEntityCount: isShared ? 2 : 1,
+        sharedWith: isShared ? [{ id: "55555555-5555-4555-8555-555555555599", label: "Valdoria" }] : [],
+        page: { ...p, mentions: [...p.mentions] },
+        tooLarge: false,
+      };
+    }
+    if (cmd === "create_entity_notes") {
+      const req = args!.request as { entityId: string; pageId: string; title: string };
+      const p = { id: req.pageId, title: req.title, body: "", revision: 0, mentions: [] };
+      pages.set(p.id, p);
+      const e = entities.find(x => x.id === req.entityId)!;
+      e.pageId = p.id;
+      e.primaryPageTitle = p.title;
+      return { entityId: req.entityId, page: { ...p } };
+    }
+    if (cmd === "save_page") {
+      const req = args!.request as { pageId: string; sessionId: string; requestId: number; title: string | null; expectedBody: string; expectedMentions: [] };
+      writeSaves.push(req.pageId);
+      const p = pages.get(req.pageId)!;
+      if (req.title !== null) p.title = req.title;
+      p.body = req.expectedBody;
+      p.revision += 1;
+      return { pageId: p.id, sessionId: req.sessionId, requestId: req.requestId, title: p.title, body: p.body, mentions: [], revision: p.revision };
+    }
+    if (cmd === "save_entity_notes") {
+      const req = args!.request as { pageId: string; sessionId: string; requestId: number; title: string | null; expectedBody: string; expectedMentions: { id: string; entityId: string; startUtf16: number; endUtf16: number }[] };
+      notesSaves.push(req.pageId);
+      const p = pages.get(req.pageId)!;
+      if (req.title !== null) p.title = req.title;
+      p.body = req.expectedBody;
+      p.mentions = req.expectedMentions;
+      p.revision += 1;
+      return { pageId: p.id, sessionId: req.sessionId, requestId: req.requestId, title: p.title, body: p.body, mentions: p.mentions, revision: p.revision };
+    }
+    return undefined;
+  });
+
+  // Open universe -> Write opens Scene One -> make Write dirty.
+  ui.open("notes.sqlite");
+  await tick();
+  const writeView = ui.view()!;
+  writeView.dispatch({ changes: { from: 0, to: 0, insert: "Draft: " } });
+  assert.equal(ui.doc.querySelector("#save-status")!.textContent, "Unsaved");
+
+  // Switch to Codex (Write stays dirty and untouched).
+  ui.doc.querySelector<HTMLButtonElement>("#mode-codex")!.click();
+  await tick();
+
+  // Ctrl+S in Codex read mode must NOT save hidden Write draft.
+  ui.doc.dispatchEvent(new ui.win.KeyboardEvent("keydown", { key: "s", ctrlKey: true, cancelable: true }));
+  await tick();
+  assert.equal(writeSaves.length, 0);
+
+  // Select ENT_NEW (even though entity_context fails with context_too_large, notes work!).
+  ui.doc.querySelector<HTMLButtonElement>(`.codex-entity-item[data-entity-id="${ENT_NEW}"]`)!.click();
+  await tick();
+  assert.match(ui.doc.querySelector("#codex-detail-context")!.textContent!, /Context too large/);
+  const startBtn = ui.doc.querySelector<HTMLButtonElement>("#codex-start-notes")!;
+  assert.ok(startBtn);
+  startBtn.click();
+  await tick();
+
+  // Notes editor is mounted with initial title = entity.label ("Corin Hale").
+  const notesTitle = ui.doc.querySelector<HTMLInputElement>("#codex-notes-title-input")!;
+  assert.equal(notesTitle.value, "Corin Hale");
+  notesTitle.value = "Corin's Chronicle";
+  notesTitle.dispatchEvent(new ui.win.Event("input"));
+
+  const notesEditorNode = ui.doc.querySelector("#codex-notes-editor .cm-editor")!;
+  const notesView = EditorView.findFromDOM(notesEditorNode)!;
+  notesView.dispatch({ changes: { from: 0, to: 0, insert: "Freeform lore about Corin." } });
+  assert.equal(ui.doc.querySelector("#codex-notes-status")!.textContent, "Unsaved");
+
+  // Ctrl+S saves ONLY Codex notes, never hidden Write!
+  ui.doc.dispatchEvent(new ui.win.KeyboardEvent("keydown", { key: "s", ctrlKey: true, cancelable: true }));
+  await tick();
+  assert.equal(notesSaves.length, 1);
+  assert.equal(writeSaves.length, 0);
+  assert.equal(ui.doc.querySelector("#codex-notes-status")!.textContent, "Saved");
+  // Entity label stays "Corin Hale" (never synced with document title).
+  assert.equal(ui.doc.querySelector("#codex-detail-title")!.textContent, "Corin Hale");
+  assert.match(ui.doc.querySelector("#codex-detail-meta")!.textContent!, /Corin's Chronicle/);
+
+  // Inspect shared document disclosure on ENT_SHARED.
+  ui.doc.querySelector<HTMLButtonElement>(`.codex-entity-item[data-entity-id="${ENT_SHARED}"]`)!.click();
+  await tick();
+  assert.match(ui.doc.querySelector(".codex-notes-shared")!.textContent!, /Shared document, also linked to 1 other entity/);
+
+  // Inspect legacy scene with mention on ENT_SCENE: read mode renders .entity-mention.
+  ui.doc.querySelector<HTMLButtonElement>(`.codex-entity-item[data-entity-id="${ENT_SCENE}"]`)!.click();
+  await tick();
+  assert.equal(ui.doc.querySelectorAll("#codex-notes-prose .entity-mention").length, 1);
+  // Enter edit mode, edit inside mention -> D1 drop notice appears.
+  ui.doc.querySelector<HTMLButtonElement>("#codex-edit-notes")!.click();
+  await tick();
+  const sceneNotesView = EditorView.findFromDOM(ui.doc.querySelector("#codex-notes-editor .cm-editor")!)!;
+  sceneNotesView.dispatch({ changes: { from: 2, to: 4, insert: "XX" } });
+  const dropNotice = ui.doc.querySelector<HTMLElement>(".codex-notes-drop-notice")!;
+  assert.equal(dropNotice.hidden, false);
+  assert.match(dropNotice.textContent!, /1 entity link was removed/);
+
+  // Discard edit via Done -> guard -> Discard -> returns cleanly to read mode, then switch back to Write.
+  ui.doc.querySelector<HTMLButtonElement>("#codex-notes-done")!.click();
+  await tick();
+  assert.equal(ui.doc.querySelector<HTMLDialogElement>("#guard")!.open, true);
+  ui.doc.querySelector<HTMLButtonElement>("#discard")!.click();
+  await tick();
+
+  ui.doc.querySelector<HTMLButtonElement>("#mode-write")!.click();
+  await tick();
+  // Unrelated dirty Write draft survived untouched!
+  assert.equal(writeView.state.doc.toString(), "Draft: Opening line.");
+  assert.equal(ui.doc.querySelector("#save-status")!.textContent, "Unsaved");
+  ui.close();
+});
+
+test("KA3-A: exclusive PageId authority, clean handoff + failed reload safety, and staged dual-draft close/open guards", async () => {
+  const ENT_A = "55555555-5555-4555-8555-555555555571";
+  const ENT_B = "55555555-5555-4555-8555-555555555572";
+  const PAGE_A = "66666666-6666-4666-8666-666666666611";
+  const PAGE_B = "66666666-6666-4666-8666-666666666612";
+
+  const pages = new Map([
+    [PAGE_A, { id: PAGE_A, title: "Alpha Doc", body: "Alpha body.", revision: 0, mentions: [] }],
+    [PAGE_B, { id: PAGE_B, title: "Beta Doc", body: "Beta body.", revision: 0, mentions: [] }],
+  ]);
+  const entities = [
+    { id: ENT_A, label: "Alpha", typeId: null, typeLabel: null, pageId: PAGE_A, primaryPageTitle: "Alpha Doc" },
+    { id: ENT_B, label: "Beta", typeId: null, typeLabel: null, pageId: PAGE_B, primaryPageTitle: "Beta Doc" },
+  ];
+
+  let failNextReadPage = false;
+  let failNextOpenUniverse = false;
+  const closeCalls: string[] = [];
+
+  const ui = setup(async (cmd, args) => {
+    if (cmd === "open_universe") {
+      if (failNextOpenUniverse) throw { kind: "read_failed" };
+      return undefined;
+    }
+    if (cmd === "page_index") return [...pages.values()].map(p => ({ id: p.id, title: p.title }));
+    if (cmd === "read_page") {
+      if (failNextReadPage) {
+        failNextReadPage = false;
+        throw { kind: "busy" };
+      }
+      return { ...pages.get(String(args!.pageId))! };
+    }
+    if (cmd === "codex_index") return { types: [], entities: entities.map(e => ({ ...e })) };
+    if (cmd === "entity_context") {
+      const e = entities.find(x => x.id === String(args!.entityId))!;
+      return { entity: { id: e.id, label: e.label }, typeLabel: null, outgoingGroups: [], incomingGroups: [], archivedOutgoingGroups: [], archivedIncomingGroups: [] };
+    }
+    if (cmd === "read_entity_notes") {
+      const e = entities.find(x => x.id === String(args!.entityId))!;
+      const p = pages.get(e.pageId)!;
+      return { entityId: e.id, pageId: p.id, linkedEntityCount: 1, sharedWith: [], page: { ...p }, tooLarge: false };
+    }
+    if (cmd === "cancel_close" || cmd === "close_window") {
+      closeCalls.push(cmd);
+      return undefined;
+    }
+    return undefined;
+  });
+
+  ui.open("auth.sqlite");
+  await tick();
+  // Write opens Alpha Doc (PAGE_A) cleanly.
+  assert.ok(ui.doc.querySelector("#page-body .cm-editor"));
+
+  // Switch to Codex -> open ENT_A -> click Edit notes -> releases clean Write editor!
+  ui.doc.querySelector<HTMLButtonElement>("#mode-codex")!.click();
+  await tick();
+  ui.doc.querySelector<HTMLButtonElement>(`.codex-entity-item[data-entity-id="${ENT_A}"]`)!.click();
+  await tick();
+  ui.doc.querySelector<HTMLButtonElement>("#codex-edit-notes")!.click();
+  await tick();
+  // Write's live CodeMirror editor was actually destroyed!
+  assert.equal(ui.doc.querySelector("#page-body .cm-editor"), null);
+
+  // Return to Write while reload fails -> Write stays read-only with Retry button, NEVER stale editing!
+  failNextReadPage = true;
+  ui.doc.querySelector<HTMLButtonElement>("#mode-write")!.click();
+  await tick();
+  assert.equal(ui.doc.querySelector("#page-body .cm-editor"), null);
+  const retryBtn = ui.doc.querySelector<HTMLButtonElement>("#write-retry-reload")!;
+  assert.ok(retryBtn);
+
+  // Retry reload succeeds -> Write editor restored.
+  retryBtn.click();
+  await tick();
+  const writeView = EditorView.findFromDOM(ui.doc.querySelector("#page-body .cm-editor")!)!;
+  assert.equal(writeView.state.doc.toString(), "Alpha body.");
+
+  // Now make Write dirty on PAGE_A -> switch to Codex -> ENT_A blocks Edit notes and offers Switch to Write!
+  writeView.dispatch({ changes: { from: 0, to: 0, insert: "Dirty " } });
+  ui.doc.querySelector<HTMLButtonElement>("#mode-codex")!.click();
+  await tick();
+  ui.doc.querySelector<HTMLButtonElement>(`.codex-entity-item[data-entity-id="${ENT_A}"]`)!.click();
+  await tick();
+  assert.equal(ui.doc.querySelector("#codex-edit-notes"), null);
+  assert.ok(ui.doc.querySelector("#codex-notes-switch-write"));
+
+  // Select ENT_B (PAGE_B) -> edit notes and make Codex notes dirty too (dual dirty drafts!).
+  ui.doc.querySelector<HTMLButtonElement>(`.codex-entity-item[data-entity-id="${ENT_B}"]`)!.click();
+  await tick();
+  ui.doc.querySelector<HTMLButtonElement>("#codex-edit-notes")!.click();
+  await tick();
+  const betaView = EditorView.findFromDOM(ui.doc.querySelector("#codex-notes-editor .cm-editor")!)!;
+  betaView.dispatch({ changes: { from: 0, to: 0, insert: "Unsaved note " } });
+
+  // Staged dual-draft close guard: choose Discard on Codex notes, then Cancel at Write guard -> BOTH drafts survive!
+  ui.controller.requestClose("close-tok-1");
+  await tick();
+  assert.match(ui.doc.querySelector("#guard-message")!.textContent!, /Beta Doc/);
+  ui.doc.querySelector<HTMLButtonElement>("#discard")!.click();
+  await tick();
+  assert.match(ui.doc.querySelector("#guard-message")!.textContent!, /Alpha Doc/);
+  ui.doc.querySelector<HTMLButtonElement>("#continue")!.click();
+  await tick();
+  assert.deepEqual(closeCalls, ["cancel_close"]);
+  // Codex notes draft was NOT prematurely destroyed!
+  assert.equal(
+    EditorView.findFromDOM(ui.doc.querySelector("#codex-notes-editor .cm-editor")!)!.state.doc.toString(),
+    "Unsaved note Beta body.",
+  );
+  assert.equal(writeView.state.doc.toString(), "Dirty Alpha body.");
+
+  // Staged dual-draft universe switch: Discard both, then open_universe fails -> BOTH drafts survive!
+  failNextOpenUniverse = true;
+  ui.open("broken.sqlite");
+  await tick();
+  ui.doc.querySelector<HTMLButtonElement>("#discard")!.click();
+  await tick();
+  ui.doc.querySelector<HTMLButtonElement>("#discard")!.click();
+  await tick();
+  assert.equal(
+    EditorView.findFromDOM(ui.doc.querySelector("#codex-notes-editor .cm-editor")!)!.state.doc.toString(),
+    "Unsaved note Beta body.",
+  );
+  assert.equal(writeView.state.doc.toString(), "Dirty Alpha body.");
+  ui.close();
+});
+
+test("KA3-A: ambiguous Start notes reconciliation unlocks on finalized absence and locks on integrity anomaly", async () => {
+  const ENT_R = "55555555-5555-4555-8555-555555555581";
+  const entities = [
+    { id: ENT_R, label: "Sable", typeId: null, typeLabel: null, pageId: null as string | null, primaryPageTitle: null as string | null },
+  ];
+  let reconcileMode: "absent" | "anomaly" = "absent";
+  let lastCreatedReq: { operationId: string; pageId: string } | null = null;
+
+  const ui = setup(async (cmd, args) => {
+    if (cmd === "page_index") return [];
+    if (cmd === "codex_index") return { types: [], entities: entities.map(e => ({ ...e })) };
+    if (cmd === "entity_context") {
+      return { entity: { id: ENT_R, label: "Sable" }, typeLabel: null, outgoingGroups: [], incomingGroups: [], archivedOutgoingGroups: [], archivedIncomingGroups: [] };
+    }
+    if (cmd === "read_entity_notes") {
+      return { entityId: ENT_R, pageId: null, linkedEntityCount: 0, sharedWith: [], page: null, tooLarge: false };
+    }
+    if (cmd === "create_entity_notes") {
+      const req = args!.request as { operationId: string; pageId: string };
+      lastCreatedReq = req;
+      throw { kind: "io" }; // Ambiguous failure -> must lock and require Verify write.
+    }
+    if (cmd === "reconcile_entity_notes_create") {
+      const req = args!.request as { operationId: string; pageId: string };
+      if (reconcileMode === "absent") {
+        return { operationId: req.operationId, finalized: true, entityExists: true, entityPageId: null, page: null };
+      }
+      // Partial orphan page anomaly!
+      return {
+        operationId: req.operationId,
+        finalized: true,
+        entityExists: true,
+        entityPageId: null,
+        page: { id: req.pageId, revision: 0, bodyIsEmpty: true, mentionCount: 0, titleIfInitial: "Sable" },
+      };
+    }
+    return undefined;
+  });
+
+  ui.open("reconcile-notes.sqlite");
+  await tick();
+  ui.doc.querySelector<HTMLButtonElement>("#mode-codex")!.click();
+  await tick();
+  ui.doc.querySelector<HTMLButtonElement>(`.codex-entity-item[data-entity-id="${ENT_R}"]`)!.click();
+  await tick();
+
+  // Ambiguous Start notes locks KA1/KA2/KA3 creation and reveals Verify write.
+  ui.doc.querySelector<HTMLButtonElement>("#codex-start-notes")!.click();
+  await tick();
+  assert.ok(lastCreatedReq);
+  assert.equal(ui.doc.querySelector<HTMLButtonElement>("#codex-new-entity")!.disabled, true);
+  assert.equal(ui.doc.querySelector<HTMLButtonElement>("#codex-start-notes")!.disabled, true);
+  const verifyBtn = ui.doc.querySelector<HTMLButtonElement>("#codex-verify-write")!;
+  assert.equal(verifyBtn.hidden, false);
+
+  // Finalized absence unlocks creation cleanly.
+  verifyBtn.click();
+  await tick();
+  assert.equal(verifyBtn.hidden, true);
+  assert.equal(ui.doc.querySelector<HTMLButtonElement>("#codex-start-notes")!.disabled, false);
+  assert.match(ui.doc.querySelector("#codex-entry-status")!.textContent!, /was not created/);
+
+  // Second ambiguous attempt -> orphan page anomaly keeps session writes permanently locked.
+  reconcileMode = "anomaly";
+  ui.doc.querySelector<HTMLButtonElement>("#codex-start-notes")!.click();
+  await tick();
+  verifyBtn.click();
+  await tick();
+  assert.equal(ui.doc.querySelector<HTMLButtonElement>("#codex-new-entity")!.disabled, true);
+  assert.equal(ui.doc.querySelector<HTMLButtonElement>("#codex-start-notes")!.disabled, true);
+  assert.match(ui.doc.querySelector("#codex-entry-status")!.textContent!, /Integrity anomaly/);
+  ui.close();
+});
+
+test("KA3-A review regressions: New entity preserves dirty notes draft and failed Open in Write preserves staged discard", async () => {
+  const ENT_A = "55555555-5555-4555-8555-555555555591";
+  const PAGE_A = "66666666-6666-4666-8666-666666666691";
+  const PAGE_W = "66666666-6666-4666-8666-666666666690";
+
+  const entities = [
+    { id: ENT_A, label: "Kestrel", typeId: null, typeLabel: null, pageId: PAGE_A, primaryPageTitle: "Kestrel Notes" },
+  ];
+  let failReadPageA = false;
+
+  const ui = setup(async (cmd, args) => {
+    if (cmd === "page_index") {
+      return [
+        { id: PAGE_W, title: "A First Scene" },
+        { id: PAGE_A, title: "Kestrel Notes" },
+      ];
+    }
+    if (cmd === "read_page") {
+      const pid = String(args!.pageId);
+      if (pid === PAGE_A && failReadPageA) throw { kind: "busy" };
+      return { id: pid, title: pid === PAGE_W ? "A First Scene" : "Kestrel Notes", body: "Initial.", revision: 0, mentions: [] };
+    }
+    if (cmd === "codex_index") return { types: [], entities: entities.map(e => ({ ...e })) };
+    if (cmd === "create_entity") {
+      const created = { id: String(args!.entityId), label: String(args!.label), typeId: null, typeLabel: null, pageId: null, primaryPageTitle: null };
+      entities.push(created);
+      return created;
+    }
+    if (cmd === "entity_context") {
+      const e = entities.find(x => x.id === String(args!.entityId))!;
+      return { entity: { id: e.id, label: e.label }, typeLabel: null, outgoingGroups: [], incomingGroups: [], archivedOutgoingGroups: [], archivedIncomingGroups: [] };
+    }
+    if (cmd === "read_entity_notes") {
+      const e = entities.find(x => x.id === String(args!.entityId))!;
+      return {
+        entityId: e.id,
+        pageId: e.pageId,
+        linkedEntityCount: e.pageId ? 1 : 0,
+        sharedWith: [],
+        page: e.pageId ? { id: e.pageId, title: "Kestrel Notes", body: "Initial.", revision: 0, mentions: [] } : null,
+        tooLarge: false,
+      };
+    }
+    return undefined;
+  });
+
+  ui.open("rev-reg.sqlite");
+  await tick();
+  ui.doc.querySelector<HTMLButtonElement>("#mode-codex")!.click();
+  await tick();
+  ui.doc.querySelector<HTMLButtonElement>(`.codex-entity-item[data-entity-id="${ENT_A}"]`)!.click();
+  await tick();
+  ui.doc.querySelector<HTMLButtonElement>("#codex-edit-notes")!.click();
+  await tick();
+  const notesView = EditorView.findFromDOM(ui.doc.querySelector("#codex-notes-editor .cm-editor")!)!;
+  notesView.dispatch({ changes: { from: 0, to: 0, insert: "Unsaved lore. " } });
+
+  // Creating a new entity while notes are dirty must NOT switch selection or destroy the dirty notes draft.
+  ui.doc.querySelector<HTMLButtonElement>("#codex-new-entity")!.click();
+  ui.doc.querySelector<HTMLInputElement>("#codex-entity-label-input")!.value = "New Harbor";
+  ui.doc.querySelector<HTMLFormElement>("#codex-entity-form")!.dispatchEvent(new ui.win.Event("submit", { cancelable: true }));
+  await tick();
+  assert.equal(
+    EditorView.findFromDOM(ui.doc.querySelector("#codex-notes-editor .cm-editor")!)!.state.doc.toString(),
+    "Unsaved lore. Initial.",
+  );
+  assert.equal(entities.length, 2);
+
+  // Open in Write -> Discard -> target read_page fails -> Codex notes draft remains intact and user stays in Codex!
+  failReadPageA = true;
+  ui.doc.querySelector<HTMLButtonElement>("#codex-notes-open-write")!.click();
+  await tick();
+  assert.equal(ui.doc.querySelector<HTMLDialogElement>("#guard")!.open, true);
+  ui.doc.querySelector<HTMLButtonElement>("#discard")!.click();
+  await tick();
+  assert.equal(ui.doc.querySelector<HTMLElement>("#codex-workspace")!.hidden, false);
+  assert.equal(
+    EditorView.findFromDOM(ui.doc.querySelector("#codex-notes-editor .cm-editor")!)!.state.doc.toString(),
+    "Unsaved lore. Initial.",
+  );
+  ui.close();
+});
