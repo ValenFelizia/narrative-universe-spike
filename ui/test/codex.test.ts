@@ -1886,3 +1886,194 @@ test("KA3-A review regressions: New entity preserves dirty notes draft and faile
   );
   ui.close();
 });
+
+test("KA3-A P2 regressions: external transitions freeze notes, Open in Write transfers exclusively, failed close preserves drafts, and pending notes universe-switch discloses reset", async () => {
+  const ENT_A = "55555555-5555-4555-8555-5555555555a1";
+  const ENT_B = "55555555-5555-4555-8555-5555555555a2";
+  const PAGE_A = "66666666-6666-4666-8666-6666666666a1";
+  const PAGE_W = "66666666-6666-4666-8666-6666666666a0";
+
+  const entities = [
+    { id: ENT_A, label: "Lira", typeId: null, typeLabel: null, pageId: PAGE_A, primaryPageTitle: "Lira Notes" },
+    { id: ENT_B, label: "Orin", typeId: null, typeLabel: null, pageId: null as string | null, primaryPageTitle: null as string | null },
+  ];
+
+  let delayedReadPage: ReturnType<typeof deferred<unknown>> | null = null;
+  let delayedOpenUniverse: ReturnType<typeof deferred<unknown>> | null = null;
+  let rejectCloseWindow = false;
+  let failStartNotes = false;
+
+  const ui = setup(async (cmd, args) => {
+    if (cmd === "open_universe") {
+      if (delayedOpenUniverse) return delayedOpenUniverse.promise;
+      return undefined;
+    }
+    if (cmd === "page_index") {
+      return [
+        { id: PAGE_W, title: "A Opening" },
+        { id: PAGE_A, title: "Lira Notes" },
+      ];
+    }
+    if (cmd === "read_page") {
+      const pid = String(args!.pageId);
+      if (pid === PAGE_A && delayedReadPage) return delayedReadPage.promise;
+      return { id: pid, title: pid === PAGE_W ? "A Opening" : "Lira Notes", body: "Base body.", revision: 0, mentions: [] };
+    }
+    if (cmd === "codex_index") return { types: [], entities: entities.map(e => ({ ...e })) };
+    if (cmd === "entity_context") {
+      const e = entities.find(x => x.id === String(args!.entityId))!;
+      return { entity: { id: e.id, label: e.label }, typeLabel: null, outgoingGroups: [], incomingGroups: [], archivedOutgoingGroups: [], archivedIncomingGroups: [] };
+    }
+    if (cmd === "read_entity_notes") {
+      const e = entities.find(x => x.id === String(args!.entityId))!;
+      return {
+        entityId: e.id,
+        pageId: e.pageId,
+        linkedEntityCount: e.pageId ? 1 : 0,
+        sharedWith: [],
+        page: e.pageId ? { id: e.pageId, title: "Lira Notes", body: "Base body.", revision: 0, mentions: [] } : null,
+        tooLarge: false,
+      };
+    }
+    if (cmd === "create_entity_notes") {
+      if (failStartNotes) throw { kind: "io" };
+      const req = args!.request as { entityId: string; pageId: string; title: string };
+      return { entityId: req.entityId, page: { id: req.pageId, title: req.title, body: "", revision: 0, mentions: [] } };
+    }
+    if (cmd === "close_window") {
+      if (rejectCloseWindow) throw { kind: "state_unavailable" };
+      return undefined;
+    }
+    if (cmd === "cancel_close") return undefined;
+    return undefined;
+  });
+
+  ui.open("p2.sqlite");
+  await tick();
+  const writeView = EditorView.findFromDOM(ui.doc.querySelector("#page-body .cm-editor")!)!;
+  writeView.dispatch({ changes: { from: 0, to: 0, insert: "Write draft. " } });
+
+  // Switch to Codex, edit ENT_A notes, make dirty.
+  ui.doc.querySelector<HTMLButtonElement>("#mode-codex")!.click();
+  await tick();
+  ui.doc.querySelector<HTMLButtonElement>(`.codex-entity-item[data-entity-id="${ENT_A}"]`)!.click();
+  await tick();
+  ui.doc.querySelector<HTMLButtonElement>("#codex-edit-notes")!.click();
+  await tick();
+  const notesView = EditorView.findFromDOM(ui.doc.querySelector("#codex-notes-editor .cm-editor")!)!;
+  const notesTitle = ui.doc.querySelector<HTMLInputElement>("#codex-notes-title-input")!;
+  notesView.dispatch({ changes: { from: 0, to: 0, insert: "Notes draft. " } });
+
+  // 1. P2 freeze during external transition + delayed IPC:
+  // Start Open in Write -> Discard notes -> Discard Write -> pause on delayed read_page!
+  delayedReadPage = deferred();
+  let codexEditorExistedWhenWriteMounted: boolean | null = null;
+  const pageBody = ui.doc.querySelector("#page-body")!;
+  const observer = new ui.win.MutationObserver(() => {
+    if (pageBody.querySelector(".cm-editor") && codexEditorExistedWhenWriteMounted === null) {
+      codexEditorExistedWhenWriteMounted = ui.doc.querySelector("#codex-notes-editor .cm-editor") !== null;
+    }
+  });
+  observer.observe(pageBody, { childList: true, subtree: true });
+
+  ui.doc.querySelector<HTMLButtonElement>("#codex-notes-open-write")!.click();
+  await tick();
+  // While #guard is open for Codex notes, editing notes is frozen!
+  assert.equal(notesTitle.readOnly, true);
+  notesView.dispatch({ changes: { from: 0, to: 0, insert: "BLOCKED " } });
+  assert.equal(notesView.state.doc.toString(), "Notes draft. Base body.");
+  notesTitle.value = "Blocked Title";
+  notesTitle.dispatchEvent(new ui.win.Event("input"));
+  assert.equal(notesTitle.value, "Lira Notes");
+
+  // Authorize discard on Codex notes -> Write guard opens -> notes STILL frozen!
+  ui.doc.querySelector<HTMLButtonElement>("#discard")!.click();
+  await tick();
+  assert.equal(notesTitle.readOnly, true);
+  notesView.dispatch({ changes: { from: 0, to: 0, insert: "BLOCKED2 " } });
+  assert.equal(notesView.state.doc.toString(), "Notes draft. Base body.");
+
+  // Authorize discard on Write -> now waiting on delayedReadPage!
+  // Neither draft has been destroyed yet, and notes remain frozen.
+  ui.doc.querySelector<HTMLButtonElement>("#discard")!.click();
+  await tick();
+  assert.ok(ui.doc.querySelector("#codex-notes-editor .cm-editor"));
+  assert.equal(notesTitle.readOnly, true);
+  notesView.dispatch({ changes: { from: 0, to: 0, insert: "BLOCKED3 " } });
+  assert.equal(notesView.state.doc.toString(), "Notes draft. Base body.");
+
+  // Reject delayedReadPage -> transition aborts, BOTH drafts preserved, and normal editing is restored!
+  delayedReadPage.reject({ kind: "busy" });
+  delayedReadPage = null;
+  await tick();
+  assert.equal(notesTitle.readOnly, false);
+  assert.equal(notesView.state.doc.toString(), "Notes draft. Base body.");
+  assert.equal(writeView.state.doc.toString(), "Write draft. Base body.");
+  notesView.dispatch({ changes: { from: 0, to: 0, insert: "Resumed. " } });
+  assert.equal(notesView.state.doc.toString(), "Resumed. Notes draft. Base body.");
+
+  // 2. P2 failed native close preserves staged discards:
+  rejectCloseWindow = true;
+  ui.controller.requestClose("close-fail-tok");
+  await tick();
+  ui.doc.querySelector<HTMLButtonElement>("#discard")!.click();
+  await tick();
+  ui.doc.querySelector<HTMLButtonElement>("#discard")!.click();
+  await tick();
+  // close_window rejected -> window is still alive and BOTH drafts survive, editable again!
+  assert.equal(notesView.state.doc.toString(), "Resumed. Notes draft. Base body.");
+  assert.equal(writeView.state.doc.toString(), "Write draft. Base body.");
+  assert.equal(notesTitle.readOnly, false);
+
+  // 3. P2 exclusive PageId transfer during successful Open in Write:
+  delayedReadPage = deferred();
+  codexEditorExistedWhenWriteMounted = null;
+  ui.doc.querySelector<HTMLButtonElement>("#codex-notes-open-write")!.click();
+  await tick();
+  ui.doc.querySelector<HTMLButtonElement>("#discard")!.click();
+  await tick();
+  ui.doc.querySelector<HTMLButtonElement>("#discard")!.click();
+  await tick();
+  delayedReadPage.resolve({ id: PAGE_A, title: "Lira Notes", body: "Base body.", revision: 0, mentions: [] });
+  delayedReadPage = null;
+  await tick();
+  observer.disconnect();
+  // Codex notes editor was ALREADY destroyed before Write's new EditorView mounted!
+  assert.equal(codexEditorExistedWhenWriteMounted, false);
+  assert.equal(ui.doc.querySelector("#codex-notes-editor .cm-editor"), null);
+  assert.ok(ui.doc.querySelector("#page-body .cm-editor"));
+
+  // 4. Universe switching with pending KA3 notes creation discloses loss of verification state:
+  ui.doc.querySelector<HTMLButtonElement>("#mode-codex")!.click();
+  await tick();
+  ui.doc.querySelector<HTMLButtonElement>(`.codex-entity-item[data-entity-id="${ENT_B}"]`)!.click();
+  await tick();
+  failStartNotes = true;
+  ui.doc.querySelector<HTMLButtonElement>("#codex-start-notes")!.click();
+  await tick();
+  assert.equal(ui.doc.querySelector<HTMLButtonElement>("#codex-verify-write")!.hidden, false);
+
+  // Submit universe switch -> confirmation dialog discloses loss of session verification.
+  delayedOpenUniverse = deferred();
+  ui.open("second-p2.sqlite");
+  await tick();
+  const closeDialog = ui.doc.querySelector<HTMLDialogElement>("#codex-close-guard")!;
+  assert.equal(closeDialog.open, true);
+  assert.match(ui.doc.querySelector("#codex-close-guard-text")!.textContent!, /Switching universes ends verification/);
+
+  // Cancel -> pendingNotesCreate remains intact!
+  ui.doc.querySelector<HTMLButtonElement>("#codex-close-stay")!.click();
+  await tick();
+  assert.equal(ui.doc.querySelector<HTMLButtonElement>("#codex-verify-write")!.hidden, false);
+
+  // Confirm switch -> opens new universe and discloses cleared verification state in status!
+  ui.open("second-p2.sqlite");
+  await tick();
+  ui.doc.querySelector<HTMLButtonElement>("#codex-close-leave")!.click();
+  await tick();
+  delayedOpenUniverse.resolve(undefined);
+  delayedOpenUniverse = null;
+  await tick();
+  assert.match(ui.doc.querySelector("#codex-status")!.textContent!, /Unverified Codex write state from the previous session was cleared/);
+  ui.close();
+});

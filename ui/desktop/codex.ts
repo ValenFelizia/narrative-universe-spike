@@ -442,7 +442,7 @@ function describeCreateError(error: unknown, target: "type" | "entity", label?: 
 }
 
 export type CodexController = {
-  activate: (token: string) => Promise<void>;
+  activate: (token: string, initialStatus?: string) => Promise<void>;
   deactivate: () => void;
   resetForUniverse: (token: string) => void;
   isBusy: () => boolean;
@@ -452,7 +452,10 @@ export type CodexController = {
   saveNotes: (fromGuard?: boolean) => Promise<boolean>;
   commitDiscardNotes: () => void;
   closeCleanNotesEditor: () => void;
+  syncExternalTransition: () => void;
+  showNotesNotice: (message: string) => void;
   handleCtrlS: () => boolean;
+  unresolvedNotesSwitchWarning: () => string | null;
   unresolvedCloseWarning: () => string | null;
 };
 
@@ -460,6 +463,7 @@ export function createCodexController(options: {
   root: HTMLElement;
   activeToken: () => string;
   isCodexActive: () => boolean;
+  isExternalTransitioning: () => boolean;
   loadIndex: (token: string) => Promise<CodexIndex>;
   loadContext: (token: string, entityId: string) => Promise<EntityContext>;
   loadNotes: (token: string, entityId: string) => Promise<EntityNotesResponse>;
@@ -614,6 +618,7 @@ export function createCodexController(options: {
   let notesEditing = false;
   let notesSession: SaveState | null = null;
   let notesEditor: EditorView | null = null;
+  let notesEditorReadOnly = false;
   const notesEditability = new Compartment();
   let notesSaving: Promise<boolean> | null = null;
   let notesUncertain = false;
@@ -727,6 +732,10 @@ export function createCodexController(options: {
     }
   }
 
+  function isNotesFrozen(): boolean {
+    return notesTransitioning || options.isExternalTransitioning();
+  }
+
   function isWriteLocked(): boolean {
     const busy =
       loadingIndex ||
@@ -734,7 +743,8 @@ export function createCodexController(options: {
       creatingEntity ||
       authoringWrite ||
       verifyingWrite ||
-      notesCreating;
+      notesCreating ||
+      options.isExternalTransitioning();
     return (
       busy ||
       !!pendingCreate ||
@@ -746,13 +756,15 @@ export function createCodexController(options: {
 
   function setControlsDisabled(): void {
     const hasToken = !!options.activeToken();
+    const extBusy = options.isExternalTransitioning();
     const busy =
       loadingIndex ||
       creatingType ||
       creatingEntity ||
       authoringWrite ||
       verifyingWrite ||
-      notesCreating;
+      notesCreating ||
+      extBusy;
     const creationLocked = isWriteLocked();
     newEntityButton.disabled = !hasToken || !indexLoaded || creationLocked;
     newTypeButton.disabled = !hasToken || !indexLoaded || creationLocked;
@@ -767,6 +779,12 @@ export function createCodexController(options: {
     const startNotesBtn = detailNotes.querySelector<HTMLButtonElement>("#codex-start-notes");
     if (startNotesBtn) {
       startNotesBtn.disabled = !hasToken || !indexLoaded || creationLocked || notesTransitioning;
+    }
+    const frozen = isNotesFrozen();
+    for (const btn of detailNotes.querySelectorAll<HTMLButtonElement>(
+      "#codex-edit-notes, #codex-notes-open-write, #codex-notes-switch-write",
+    )) {
+      if (!notesSession) btn.disabled = frozen;
     }
     syncPersistentNotices();
   }
@@ -944,6 +962,7 @@ export function createCodexController(options: {
   function clearNotesEditor(): void {
     notesEditor?.destroy();
     notesEditor = null;
+    notesEditorReadOnly = false;
     notesSession = null;
     notesEditing = false;
     notesUncertain = false;
@@ -996,11 +1015,19 @@ export function createCodexController(options: {
 
   function paintNotesControls(): void {
     if (!notesSession) return;
+    const frozen = isNotesFrozen();
+    const readOnlyEditor =
+      frozen || notesVerifying || notesSession.baseRevision >= MAX_SUPPORTED_REVISION;
     if (notesTitleInput) {
-      notesTitleInput.readOnly =
-        notesTransitioning ||
-        notesVerifying ||
-        notesSession.baseRevision >= MAX_SUPPORTED_REVISION;
+      notesTitleInput.readOnly = readOnlyEditor;
+    }
+    if (notesEditor && readOnlyEditor !== notesEditorReadOnly) {
+      notesEditorReadOnly = readOnlyEditor;
+      notesEditor.dispatch({
+        effects: notesEditability.reconfigure(
+          readOnlyEditor ? [EditorState.readOnly.of(true), EditorView.editable.of(false)] : [],
+        ),
+      });
     }
     const labels: Record<SaveState["status"], string> = {
       clean: "Saved",
@@ -1038,7 +1065,7 @@ export function createCodexController(options: {
     }
     if (notesSaveBtn) {
       notesSaveBtn.disabled =
-        notesTransitioning ||
+        frozen ||
         notesVerifying ||
         notesSession.baseRevision >= MAX_SUPPORTED_REVISION ||
         !isDirty(notesSession) ||
@@ -1047,10 +1074,10 @@ export function createCodexController(options: {
     }
     if (notesVerifyBtn) {
       notesVerifyBtn.hidden = notesSession.status !== "busy" || !notesUncertain;
-      notesVerifyBtn.disabled = notesTransitioning || notesVerifying;
+      notesVerifyBtn.disabled = frozen || notesVerifying;
     }
     const navBusy =
-      notesTransitioning ||
+      frozen ||
       notesVerifying ||
       !!notesSaving ||
       notesSession.inFlight !== null;
@@ -1079,7 +1106,7 @@ export function createCodexController(options: {
       notesSession.status !== "busy" ||
       !notesUncertain ||
       notesVerifying ||
-      notesTransitioning
+      isNotesFrozen()
     ) {
       return;
     }
@@ -1119,7 +1146,7 @@ export function createCodexController(options: {
   }
 
   async function saveNotes(fromGuard = false): Promise<boolean> {
-    if (notesVerifying || (!fromGuard && notesTransitioning)) return false;
+    if (notesVerifying || (!fromGuard && isNotesFrozen())) return false;
     if (notesSaving) return notesSaving;
     if (!notesSession || ["stale", "error", "busy"].includes(notesSession.status)) return false;
     if (!isDirty(notesSession)) return true;
@@ -1291,14 +1318,6 @@ export function createCodexController(options: {
           }
         }
       }
-      if (notesSession && notesSession.baseRevision >= MAX_SUPPORTED_REVISION && notesEditor) {
-        notesEditor.dispatch({
-          effects: notesEditability.reconfigure([
-            EditorState.readOnly.of(true),
-            EditorView.editable.of(false),
-          ]),
-        });
-      }
       paintNotesControls();
       return !!notesSession && notesSession.status === "clean" && !isDirty(notesSession);
     })();
@@ -1326,6 +1345,7 @@ export function createCodexController(options: {
     notes: EntityNotesResponse,
     focusEditor = true,
   ): void {
+    if (isNotesFrozen()) return;
     const page = notes.page;
     if (!page || page.revision === null) return;
     const writeState = options.inspectWritePage(page.id);
@@ -1395,19 +1415,22 @@ export function createCodexController(options: {
     doneBtn.textContent = "Done";
     doneBtn.addEventListener("click", () => {
       void (async () => {
-        if (notesSaving || notesVerifying || notesCreating || notesTransitioning) return;
+        if (notesSaving || notesVerifying || notesCreating || isNotesFrozen()) return;
+        const epoch = universeEpoch;
         notesTransitioning = true;
         paintNotesControls();
         try {
           const decision = await guardNotesLeave();
-          if (decision === "cancel") return;
+          if (decision === "cancel" || epoch !== universeEpoch) return;
           clearNotesEditor();
           const latest = entities.find(e => e.id === entity.id) ?? entity;
           await loadSelectedNotes(latest);
         } finally {
-          notesTransitioning = false;
-          setControlsDisabled();
-          paintNotesControls();
+          if (epoch === universeEpoch) {
+            notesTransitioning = false;
+            setControlsDisabled();
+            paintNotesControls();
+          }
         }
       })();
     });
@@ -1445,7 +1468,11 @@ export function createCodexController(options: {
     titleIn.autocomplete = "off";
     titleIn.value = page.title;
     titleIn.addEventListener("input", () => {
-      if (!notesSession || titleIn.readOnly) return;
+      if (!notesSession) return;
+      if (titleIn.readOnly || isNotesFrozen()) {
+        titleIn.value = notesSession.draftTitle;
+        return;
+      }
       try {
         notesSession = recordTitleEdit(notesSession, titleIn.value);
         if (notesSession.detail?.startsWith("notes_too_large")) {
@@ -1503,7 +1530,7 @@ export function createCodexController(options: {
         if (
           !notesSession ||
           (transactions.some(tr => tr.docChanged || mentionEffects(tr).length > 0) &&
-            (notesTransitioning ||
+            (isNotesFrozen() ||
               notesVerifying ||
               notesSession.baseRevision >= MAX_SUPPORTED_REVISION))
         ) {
@@ -1764,7 +1791,7 @@ export function createCodexController(options: {
   }
 
   async function verifyNotesCreate(): Promise<void> {
-    if (!pendingNotesCreate || verifyingWrite || loadingIndex) return;
+    if (!pendingNotesCreate || verifyingWrite || loadingIndex || options.isExternalTransitioning()) return;
     const pending = pendingNotesCreate;
     if (options.activeToken() !== pending.token || universeEpoch !== pending.epoch) {
       pendingNotesCreate = null;
@@ -2030,22 +2057,25 @@ export function createCodexController(options: {
 
   async function selectEntity(entityId: string): Promise<void> {
     if (entityId === selectedEntityId) return;
-    if (notesSaving || notesVerifying || notesCreating || notesTransitioning) return;
+    if (notesSaving || notesVerifying || notesCreating || isNotesFrozen()) return;
     const entity = entities.find(entry => entry.id === entityId);
     if (!entity) return;
+    const epoch = universeEpoch;
     notesTransitioning = true;
     paintNotesControls();
     try {
       const decision = await guardNotesLeave();
-      if (decision === "cancel") return;
+      if (decision === "cancel" || epoch !== universeEpoch) return;
       clearNotesEditor();
       selectedEntityId = entity.id;
       renderEntityList();
       await Promise.all([loadSelectedNotes(entity), loadSelectedContext(entity)]);
     } finally {
-      notesTransitioning = false;
-      setControlsDisabled();
-      paintNotesControls();
+      if (epoch === universeEpoch) {
+        notesTransitioning = false;
+        setControlsDisabled();
+        paintNotesControls();
+      }
     }
   }
 
@@ -2253,6 +2283,7 @@ export function createCodexController(options: {
   });
 
   refreshButton.addEventListener("click", () => {
+    if (options.isExternalTransitioning()) return;
     void refreshIndex();
   });
 
@@ -3013,6 +3044,7 @@ export function createCodexController(options: {
   });
 
   verifyWriteButton.addEventListener("click", () => {
+    if (options.isExternalTransitioning()) return;
     if (pendingNotesCreate) {
       void verifyNotesCreate();
     } else {
@@ -3313,12 +3345,12 @@ export function createCodexController(options: {
   });
 
   return {
-    async activate(token: string): Promise<void> {
+    async activate(token: string, initialStatus?: string): Promise<void> {
       if (!token) return;
       if (loadedToken !== token) {
         indexLoaded = false;
       }
-      await refreshIndex();
+      await refreshIndex(undefined, initialStatus);
     },
     deactivate(): void {
       contextVersion++;
@@ -3421,10 +3453,27 @@ export function createCodexController(options: {
         clearNotesEditor();
       }
     },
+    syncExternalTransition(): void {
+      setControlsDisabled();
+      paintNotesControls();
+    },
+    showNotesNotice(message: string): void {
+      if (notesStatusEl) {
+        notesStatusEl.textContent = message;
+        notesStatusEl.dataset.severity = "warning";
+      } else {
+        entryStatusEl.textContent = message;
+        entryStatusEl.dataset.severity = "warning";
+      }
+    },
     handleCtrlS(): boolean {
-      if (!notesEditing || !notesSession) return false;
+      if (!notesEditing || !notesSession || isNotesFrozen()) return false;
       void saveNotes();
       return true;
+    },
+    unresolvedNotesSwitchWarning(): string | null {
+      if (!pendingNotesCreate) return null;
+      return `${pendingNotesCreate.notice} Switching universes ends verification for this session without durable recovery. Switch universe anyway?`;
     },
     unresolvedCloseWarning(): string | null {
       const notice = persistentLockNotice();

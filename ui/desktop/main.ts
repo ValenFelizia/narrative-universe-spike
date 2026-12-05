@@ -56,6 +56,7 @@ export function initDesktop(invokeCommand: typeof invoke): { requestClose: (toke
   const saveProceed = document.querySelector<HTMLButtonElement>("#save-proceed")!;
   const discard = document.querySelector<HTMLButtonElement>("#discard")!;
   const codexCloseDialog = document.querySelector<HTMLDialogElement>("#codex-close-guard")!;
+  const codexCloseTitle = document.querySelector<HTMLElement>("#codex-close-guard-title")!;
   const codexCloseText = document.querySelector<HTMLElement>("#codex-close-guard-text")!;
   const codexCloseStay = document.querySelector<HTMLButtonElement>("#codex-close-stay")!;
   const codexCloseLeave = document.querySelector<HTMLButtonElement>("#codex-close-leave")!;
@@ -109,6 +110,7 @@ export function initDesktop(invokeCommand: typeof invoke): { requestClose: (toke
     discardDisabled: boolean;
   }): Promise<"keep" | "save" | "discard"> {
     deciding = true;
+    paint();
     guardMessage.textContent = opts.message;
     saveProceed.disabled = opts.saveDisabled;
     discard.disabled = opts.discardDisabled;
@@ -130,6 +132,7 @@ export function initDesktop(invokeCommand: typeof invoke): { requestClose: (toke
       });
     } finally {
       deciding = false;
+      paint();
     }
   }
 
@@ -192,6 +195,7 @@ export function initDesktop(invokeCommand: typeof invoke): { requestClose: (toke
     root: codexWorkspace,
     activeToken: () => universeToken,
     isCodexActive: () => mode === "codex",
+    isExternalTransitioning: () => transitioning || deciding || loading,
     loadIndex: token => invokeCommand<CodexIndex>("codex_index", { universeToken: token }),
     loadContext: (token, entityId) => invokeCommand<EntityContext>("entity_context", { universeToken: token, entityId }),
     loadNotes: (token, entityId) => invokeCommand<EntityNotesResponse>("read_entity_notes", { universeToken: token, entityId }),
@@ -237,24 +241,48 @@ export function initDesktop(invokeCommand: typeof invoke): { requestClose: (toke
             if (!(await save(true))) return;
           }
         }
-        // Load target page before committing any staged Codex notes discard so
-        // a failed read_page never destroys an uncommitted draft.
+        // Prepare target page via read-only IPC BEFORE releasing Codex authority
+        // or constructing Write's replacement SaveState/EditorView.
+        let preparedPage: PageContent | null = null;
         if (selectedPageId !== pageId || writeNeedsReload) {
-          const ok = await selectPage(pageId, false);
-          if (!ok) {
+          const tokenAtStart = universeToken;
+          const requestVersion = ++version;
+          loading = true;
+          paint();
+          try {
+            const loaded = await invokeCommand<PageContent>("read_page", {
+              pageId,
+              universeToken: tokenAtStart,
+            });
+            if (requestVersion !== version || universeToken !== tokenAtStart || loaded.id !== pageId) {
+              return;
+            }
+            preparedPage = loaded;
+          } catch {
             if (!discardCodex && selectedPageId === pageId && writeNeedsReload) {
               codex.closeCleanNotesEditor();
               returnToCodexLabel = entityLabel;
               applyModeSwitchToWrite();
               renderWriteReloadFailure(pageId);
+            } else {
+              const msg = "The target document could not be read. Your current draft is preserved.";
+              status.textContent = msg;
+              codex.showNotesNotice(msg);
             }
             return;
+          } finally {
+            if (requestVersion === version) loading = false;
+            paint();
           }
-          writeNeedsReload = false;
         }
-        // Target load succeeded (or Write already holds this page): commit staged exit.
+        // Release Codex authority FIRST so two live SaveStates never coexist
+        // for the same PageId, then mount the prepared Write page.
         if (discardCodex) codex.commitDiscardNotes();
         else codex.closeCleanNotesEditor();
+
+        if (preparedPage) {
+          mountWritePage(preparedPage);
+        }
 
         returnToCodexLabel = entityLabel;
         applyModeSwitchToWrite();
@@ -372,6 +400,7 @@ export function initDesktop(invokeCommand: typeof invoke): { requestClose: (toke
           if (choice === "keep") return;
           if (choice === "save") {
             if (!(await codex.saveNotes(true))) return;
+            codex.closeCleanNotesEditor();
           } else {
             codex.commitDiscardNotes();
           }
@@ -395,6 +424,7 @@ export function initDesktop(invokeCommand: typeof invoke): { requestClose: (toke
 
   function paint(): void {
     connect.refresh();
+    codex.syncExternalTransition();
     const busyAsync = loading || deciding || transitioning || verifying || !!saving;
     modeWrite.disabled = busyAsync;
     modeCodex.disabled = !universeToken || busyAsync;
@@ -543,6 +573,34 @@ export function initDesktop(invokeCommand: typeof invoke): { requestClose: (toke
 
   function clearPage(): void { editor?.destroy(); editor = null; session = null; uncertain = false; body.replaceChildren(); saveStatus.textContent = ""; paint(); }
 
+  function mountWritePage(page: PageContent): void {
+    clearPage();
+    writeNeedsReload = false;
+    selectedPageId = page.id; if (mode === "write") contextName.textContent = displayTitle(page.title);
+    title.textContent = page.title; titleInput.value = page.title; titleInput.hidden = false; title.hidden = true;
+    pane.scrollTop = 0;
+    for (const button of list.querySelectorAll<HTMLButtonElement>("button")) button.setAttribute("aria-current", String(button.dataset.pageId === selectedPageId));
+    const decision = decideEditing(page.body, page.mentions.length);
+    const titleDecision = decideEditing(page.title, 0);
+    if (!decision.editable || !titleDecision.editable || page.title.includes("\n") || page.revision === null || page.revision >= MAX_SUPPORTED_REVISION) {
+      title.hidden = false; titleInput.hidden = true;
+      body.textContent = page.body;
+      saveStatus.textContent = page.title.includes("\n") ? "This page title contains line breaks and is read-only." : !decision.editable ? ({carriage_return:"This page contains carriage returns and is read-only.", nul:"This page contains NUL and is read-only.", unpaired_surrogate:"This page contains unsupported text and is read-only."})[decision.reason] : !titleDecision.editable ? "This page title contains unsupported text and is read-only." : "This page revision is not editable.";
+    } else {
+      session = openSession({sessionId: crypto.randomUUID(), pageId: page.id, doc: page.body, title: page.title, revision: page.revision, mentions: page.mentions});
+      editor = new EditorView({parent: body, state: EditorState.create({doc: page.body, extensions: [mentionHistory(page.mentions), connect.extensions, history(), keymap.of([...defaultKeymap, ...historyKeymap]), EditorView.lineWrapping, editability.of([])]}), dispatchTransactions(transactions, view) {
+        if (!session || (transactions.some(transaction => transaction.docChanged || mentionEffects(transaction).length > 0) && (loading || deciding || transitioning || session.baseRevision >= MAX_SUPPORTED_REVISION))) return;
+        let next = session;
+        try { for (const transaction of transactions) next = recordTransaction(next, transaction); }
+        catch { saveStatus.textContent = "This edit is not supported; the draft was not changed."; return; }
+        session = next; view.update(transactions); paint();
+      }});
+      paint();
+    }
+    status.textContent = "";
+    if (mode === "write" && narrow()) { setLibrary(false, false); if (editor) editor.focus(); else toggleLibrary.focus(); }
+  }
+
   async function selectPage(id: string, guarded = true): Promise<boolean> {
     if (guarded) {
       if (transitioning) return false;
@@ -552,34 +610,11 @@ export function initDesktop(invokeCommand: typeof invoke): { requestClose: (toke
     }
     const requestVersion = ++version;
     loading = true;
+    paint();
     try {
       const page = await invokeCommand<PageContent>("read_page", {pageId: id, universeToken});
       if (requestVersion !== version) return false;
-      clearPage();
-      writeNeedsReload = false;
-      selectedPageId = page.id; if (mode === "write") contextName.textContent = displayTitle(page.title);
-      title.textContent = page.title; titleInput.value = page.title; titleInput.hidden = false; title.hidden = true;
-      pane.scrollTop = 0;
-      for (const button of list.querySelectorAll<HTMLButtonElement>("button")) button.setAttribute("aria-current", String(button.dataset.pageId === selectedPageId));
-      const decision = decideEditing(page.body, page.mentions.length);
-      const titleDecision = decideEditing(page.title, 0);
-      if (!decision.editable || !titleDecision.editable || page.title.includes("\n") || page.revision === null || page.revision >= MAX_SUPPORTED_REVISION) {
-        title.hidden = false; titleInput.hidden = true;
-        body.textContent = page.body;
-        saveStatus.textContent = page.title.includes("\n") ? "This page title contains line breaks and is read-only." : !decision.editable ? ({carriage_return:"This page contains carriage returns and is read-only.", nul:"This page contains NUL and is read-only.", unpaired_surrogate:"This page contains unsupported text and is read-only."})[decision.reason] : !titleDecision.editable ? "This page title contains unsupported text and is read-only." : "This page revision is not editable.";
-      } else {
-        session = openSession({sessionId: crypto.randomUUID(), pageId: page.id, doc: page.body, title: page.title, revision: page.revision, mentions: page.mentions});
-        editor = new EditorView({parent: body, state: EditorState.create({doc: page.body, extensions: [mentionHistory(page.mentions), connect.extensions, history(), keymap.of([...defaultKeymap, ...historyKeymap]), EditorView.lineWrapping, editability.of([])]}), dispatchTransactions(transactions, view) {
-          if (!session || (transactions.some(transaction => transaction.docChanged || mentionEffects(transaction).length > 0) && (loading || deciding || transitioning || session.baseRevision >= MAX_SUPPORTED_REVISION))) return;
-          let next = session;
-          try { for (const transaction of transactions) next = recordTransaction(next, transaction); }
-          catch { saveStatus.textContent = "This edit is not supported; the draft was not changed."; return; }
-          session = next; view.update(transactions); paint();
-        }});
-        paint();
-      }
-      status.textContent = "";
-      if (mode === "write" && narrow()) { setLibrary(false, false); if (editor) editor.focus(); else toggleLibrary.focus(); }
+      mountWritePage(page);
       return true;
     } catch {
       if (requestVersion === version) status.textContent = "The page could not be read. Your current draft is preserved.";
@@ -637,24 +672,36 @@ export function initDesktop(invokeCommand: typeof invoke): { requestClose: (toke
 
   form.addEventListener("submit", async event => {
     event.preventDefault();
-    if (transitioning || codex.hasInFlightWrite()) return;
+    if (transitioning || codex.isBusy()) return;
     transitioning = true;
     paint();
     const staged = await stageExitAllGuards(false);
     if (!staged.ok) { transitioning = false; paint(); return; }
+    const notesSwitchWarning = codex.unresolvedNotesSwitchWarning();
+    if (notesSwitchWarning && !(await confirmUnresolvedCodexClose(notesSwitchWarning, "Unresolved notes creation", "Switch universe anyway"))) {
+      transitioning = false;
+      paint();
+      return;
+    }
+    const hadUnresolvedPrior = codex.unresolvedCloseWarning() !== null;
     const path = input.value;
     loading = true; ++version;
+    paint();
     try {
       const opened = await invokeCommand<OpenedUniverse>("open_universe", {databasePath: path});
       staged.commitDiscards();
       universeToken = opened.token; pendingCreate = null; pages = opened.pages;
       selectedPageId = null; writeNeedsReload = false; returnToCodexLabel = null; backToCodex.hidden = true;
+      const resetDisclosure = hadUnresolvedPrior
+        ? "Switched universe. Unverified Codex write state from the previous session was cleared without durable recovery."
+        : undefined;
       codex.resetForUniverse(universeToken);
-      if (mode === "codex") void codex.activate(universeToken);
+      if (mode === "codex") void codex.activate(universeToken, resetDisclosure);
       clearPage(); renderPages();
       name.textContent = path.split(/[\\/]/).at(-1) || path; windowUniverse.textContent = ` · ${name.textContent}`;
       if (pages.length) { loading = false; await selectPage(pages[0]!.id, false); }
       else { title.hidden = false; titleInput.hidden = true; if (mode === "write") contextName.textContent = "No document selected"; title.textContent = "No document selected"; body.textContent = "This universe has no pages."; }
+      if (resetDisclosure && !status.textContent) status.textContent = resetDisclosure;
     } catch { status.textContent = "The universe could not be opened."; }
     finally { loading = false; transitioning = false; paint(); }
   });
@@ -679,7 +726,13 @@ export function initDesktop(invokeCommand: typeof invoke): { requestClose: (toke
       }
     }
   });
-  async function confirmUnresolvedCodexClose(warning: string): Promise<boolean> {
+  async function confirmUnresolvedCodexClose(
+    warning: string,
+    heading = "Unresolved Codex write",
+    leaveLabel = "Close anyway",
+  ): Promise<boolean> {
+    codexCloseTitle.textContent = heading;
+    codexCloseLeave.textContent = leaveLabel;
     codexCloseText.textContent = warning;
     return new Promise<boolean>(resolve => {
       let settled = false;
@@ -703,7 +756,7 @@ export function initDesktop(invokeCommand: typeof invoke): { requestClose: (toke
   }
 
   return {requestClose: (token: string) => { void (async () => {
-    if (transitioning || codex.hasInFlightWrite()) {
+    if (transitioning || codex.isBusy()) {
       await invokeCommand("cancel_close", {token});
       return;
     }
@@ -719,8 +772,13 @@ export function initDesktop(invokeCommand: typeof invoke): { requestClose: (toke
         await invokeCommand("cancel_close", {token});
         return;
       }
-      staged.commitDiscards();
-      await invokeCommand("close_window", {token});
+      // Do not destroy in-memory drafts before native close_window succeeds:
+      // if close_window rejects and the window stays alive, drafts survive.
+      try {
+        await invokeCommand("close_window", {token});
+      } catch {
+        /* Window remained alive; preserve staged uncommitted drafts. */
+      }
     } finally { transitioning = false; paint(); }
   })(); }};
 }
