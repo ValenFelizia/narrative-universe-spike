@@ -1,3 +1,20 @@
+import { Compartment, EditorState } from "@codemirror/state";
+import { EditorView, keymap } from "@codemirror/view";
+import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
+import { decideEditing } from "../src/adapter.ts";
+import { mentionHistory, mentionEffects, recordTransaction } from "../src/mention-history.ts";
+import type { Mention } from "../src/mentions.ts";
+import {
+  applyReply,
+  beginSave,
+  isDirty,
+  MAX_SUPPORTED_REVISION,
+  openSession,
+  pendingDrops,
+  reconcileBusy,
+  recordTitleEdit,
+  type SaveState,
+} from "../src/save-session.ts";
 import {
   renderCodexEntrySections,
   suffixed,
@@ -6,6 +23,12 @@ import {
   type EntityContext,
   type RevealProvenance,
 } from "./connect.ts";
+import {
+  checkNotesSaveBounds,
+  deriveInitialNotesTitle,
+  mentionDecorationExtension,
+  renderProseWithMentions,
+} from "./notes-bounds.ts";
 
 export type TypeIndexEntry = { id: string; label: string };
 export type CodexEntityEntry = {
@@ -13,11 +36,83 @@ export type CodexEntityEntry = {
   label: string;
   typeId: string | null;
   typeLabel: string | null;
+  pageId: string | null;
   primaryPageTitle: string | null;
 };
 export type CodexIndex = {
   types: TypeIndexEntry[];
   entities: CodexEntityEntry[];
+};
+
+export type NotesPageContent = {
+  id: string;
+  title: string;
+  body: string;
+  revision: number | null;
+  mentions: Mention[];
+};
+
+export type SharedEntityEntry = { id: string; label: string };
+
+export type EntityNotesResponse = {
+  entityId: string;
+  pageId: string | null;
+  linkedEntityCount: number;
+  sharedWith: SharedEntityEntry[];
+  page: NotesPageContent | null;
+  tooLarge: boolean;
+};
+
+export type CreateEntityNotesRequest = {
+  universeToken: string;
+  operationId: string;
+  entityId: string;
+  pageId: string;
+  title: string;
+};
+
+export type EntityNotesCreated = {
+  entityId: string;
+  page: NotesPageContent;
+};
+
+export type ReconcileEntityNotesCreateRequest = {
+  universeToken: string;
+  operationId: string;
+  entityId: string;
+  pageId: string;
+};
+
+export type ReconciledPageProbe = {
+  id: string;
+  revision: number | null;
+  bodyIsEmpty: boolean;
+  mentionCount: number;
+  titleIfInitial: string | null;
+};
+
+export type ReconcileEntityNotesCreateResponse = {
+  operationId: string;
+  finalized: boolean;
+  entityExists: boolean;
+  entityPageId: string | null;
+  page: ReconciledPageProbe | null;
+};
+
+export type NotesSaveResponse = {
+  pageId: string;
+  sessionId: string;
+  requestId: number;
+  title: string;
+  body: string;
+  mentions: Mention[];
+  revision: number;
+};
+
+export type NotesGuardDescriptor = {
+  label: string;
+  saveDisabled: boolean;
+  discardDisabled: boolean;
 };
 
 export type CanonLiteral = "ACORDADO" | "PROVISIONAL" | "ABIERTO" | "MISTERIO_INTENCIONAL";
@@ -118,6 +213,17 @@ type PendingKnowledgeWrite = {
   expectedDefinition: ContextDefinition | null;
   expectedAssertion: PersistedAssertion | null;
   summaryLabel: string;
+  notice: string;
+};
+
+type PendingNotesCreate = {
+  token: string;
+  epoch: number;
+  operationId: string;
+  entityId: string;
+  pageId: string;
+  expectedTitle: string;
+  entityLabel: string;
   notice: string;
 };
 
@@ -271,6 +377,7 @@ function isDefiniteNonCommit(error: unknown): boolean {
     case "definition_archived":
     case "not_applicable":
     case "value_mismatch":
+    case "page_already_associated":
     case "operation_cancelled":
     case "universe_changed":
     case "universe_not_open":
@@ -335,11 +442,20 @@ function describeCreateError(error: unknown, target: "type" | "entity", label?: 
 }
 
 export type CodexController = {
-  activate: (token: string) => Promise<void>;
+  activate: (token: string, initialStatus?: string) => Promise<void>;
   deactivate: () => void;
   resetForUniverse: (token: string) => void;
   isBusy: () => boolean;
   hasInFlightWrite: () => boolean;
+  hasUnsavedNotes: () => boolean;
+  notesGuardDescriptor: () => NotesGuardDescriptor | null;
+  saveNotes: (fromGuard?: boolean) => Promise<boolean>;
+  commitDiscardNotes: () => void;
+  closeCleanNotesEditor: () => void;
+  syncExternalTransition: () => void;
+  showNotesNotice: (message: string) => void;
+  handleCtrlS: () => boolean;
+  unresolvedNotesSwitchWarning: () => string | null;
   unresolvedCloseWarning: () => string | null;
 };
 
@@ -347,8 +463,31 @@ export function createCodexController(options: {
   root: HTMLElement;
   activeToken: () => string;
   isCodexActive: () => boolean;
+  isExternalTransitioning: () => boolean;
   loadIndex: (token: string) => Promise<CodexIndex>;
   loadContext: (token: string, entityId: string) => Promise<EntityContext>;
+  loadNotes: (token: string, entityId: string) => Promise<EntityNotesResponse>;
+  createNotes: (request: CreateEntityNotesRequest) => Promise<EntityNotesCreated>;
+  reconcileNotesCreate: (
+    request: ReconcileEntityNotesCreateRequest,
+  ) => Promise<ReconcileEntityNotesCreateResponse>;
+  saveNotesPage: (request: {
+    universeToken: string;
+    pageId: string;
+    sessionId: string;
+    requestId: number;
+    expectedRevision: number;
+    title: string | null;
+    edits: unknown[];
+    expectedBody: string;
+    expectedMentions: Mention[];
+  }) => Promise<NotesSaveResponse>;
+  readPage: (token: string, pageId: string) => Promise<NotesPageContent>;
+  inspectWritePage: (pageId: string) => "none" | "clean" | "held";
+  releaseCleanWritePage: (pageId: string) => void;
+  requestSwitchToWritePage: (pageId: string, entityLabel: string) => Promise<void>;
+  promptNotesGuard: (descriptor: NotesGuardDescriptor) => Promise<"keep" | "save" | "discard">;
+  notifyPagesChanged: (page: { id: string; title: string }, created: boolean) => void;
   createType: (token: string, typeId: string, label: string) => Promise<TypeIndexEntry>;
   createEntity: (
     token: string,
@@ -378,6 +517,7 @@ export function createCodexController(options: {
   const detailTitle = options.root.querySelector<HTMLElement>("#codex-detail-title")!;
   const detailMeta = options.root.querySelector<HTMLElement>("#codex-detail-meta")!;
   const entryStatusEl = options.root.querySelector<HTMLElement>("#codex-entry-status")!;
+  const detailNotes = options.root.querySelector<HTMLElement>("#codex-detail-notes")!;
   const detailContext = options.root.querySelector<HTMLElement>("#codex-detail-context")!;
 
   const typeDialog = document.querySelector<HTMLDialogElement>("#codex-type-dialog")!;
@@ -473,6 +613,24 @@ export function createCodexController(options: {
   let indexVersion = 0;
   let universeEpoch = 0;
   let contextVersion = 0;
+  let notesVersion = 0;
+  let currentNotes: EntityNotesResponse | null = null;
+  let notesEditing = false;
+  let notesSession: SaveState | null = null;
+  let notesEditor: EditorView | null = null;
+  let notesEditorReadOnly = false;
+  const notesEditability = new Compartment();
+  let notesSaving: Promise<boolean> | null = null;
+  let notesUncertain = false;
+  let notesVerifying = false;
+  let notesCreating = false;
+  let notesTransitioning = false;
+  let pendingNotesCreate: PendingNotesCreate | null = null;
+  let notesStatusEl: HTMLElement | null = null;
+  let notesSaveBtn: HTMLButtonElement | null = null;
+  let notesVerifyBtn: HTMLButtonElement | null = null;
+  let notesTitleInput: HTMLInputElement | null = null;
+  let notesDropNoticeEl: HTMLElement | null = null;
   let creatingType = false;
   let creatingEntity = false;
   let authoringWrite = false;
@@ -556,6 +714,7 @@ export function createCodexController(options: {
 
   function persistentLockNotice(): string | null {
     if (integrityAnomaly) return integrityAnomaly;
+    if (pendingNotesCreate) return pendingNotesCreate.notice;
     if (pendingKnowledgeWrite) return pendingKnowledgeWrite.notice;
     if (pendingCreate) return pendingCreate.notice;
     return null;
@@ -573,24 +732,59 @@ export function createCodexController(options: {
     }
   }
 
+  function isNotesFrozen(): boolean {
+    return notesTransitioning || options.isExternalTransitioning();
+  }
+
   function isWriteLocked(): boolean {
-    const busy = loadingIndex || creatingType || creatingEntity || authoringWrite || verifyingWrite;
-    return busy || !!pendingCreate || !!pendingKnowledgeWrite || !!integrityAnomaly;
+    const busy =
+      loadingIndex ||
+      creatingType ||
+      creatingEntity ||
+      authoringWrite ||
+      verifyingWrite ||
+      notesCreating ||
+      options.isExternalTransitioning();
+    return (
+      busy ||
+      !!pendingCreate ||
+      !!pendingKnowledgeWrite ||
+      !!pendingNotesCreate ||
+      !!integrityAnomaly
+    );
   }
 
   function setControlsDisabled(): void {
     const hasToken = !!options.activeToken();
-    const busy = loadingIndex || creatingType || creatingEntity || authoringWrite || verifyingWrite;
+    const extBusy = options.isExternalTransitioning();
+    const busy =
+      loadingIndex ||
+      creatingType ||
+      creatingEntity ||
+      authoringWrite ||
+      verifyingWrite ||
+      notesCreating ||
+      extBusy;
     const creationLocked = isWriteLocked();
     newEntityButton.disabled = !hasToken || !indexLoaded || creationLocked;
     newTypeButton.disabled = !hasToken || !indexLoaded || creationLocked;
     refreshButton.disabled = !hasToken || busy;
-    verifyWriteButton.hidden = !pendingKnowledgeWrite;
+    verifyWriteButton.hidden = !pendingKnowledgeWrite && !pendingNotesCreate;
     verifyWriteButton.disabled = !hasToken || busy;
     searchInput.disabled = !hasToken || !indexLoaded;
     typeFilterSelect.disabled = !hasToken || !indexLoaded;
     for (const btn of detailContext.querySelectorAll<HTMLButtonElement>("#codex-new-property, .codex-add-value-btn")) {
       btn.disabled = !hasToken || !indexLoaded || creationLocked;
+    }
+    const startNotesBtn = detailNotes.querySelector<HTMLButtonElement>("#codex-start-notes");
+    if (startNotesBtn) {
+      startNotesBtn.disabled = !hasToken || !indexLoaded || creationLocked || notesTransitioning;
+    }
+    const frozen = isNotesFrozen();
+    for (const btn of detailNotes.querySelectorAll<HTMLButtonElement>(
+      "#codex-edit-notes, #codex-notes-open-write, #codex-notes-switch-write",
+    )) {
+      if (!notesSession) btn.disabled = frozen;
     }
     syncPersistentNotices();
   }
@@ -685,6 +879,9 @@ export function createCodexController(options: {
   }
 
   function renderDetailEmpty(): void {
+    clearNotesEditor();
+    currentNotes = null;
+    detailNotes.replaceChildren();
     currentContext = null;
     detailTitle.textContent = entities.length ? "Select an entity" : "Codex";
     detailMeta.replaceChildren();
@@ -756,6 +953,1022 @@ export function createCodexController(options: {
     }
     idDisclosure.append(idSummary, idBody);
     detailMeta.append(idDisclosure);
+  }
+
+  function displayDocTitle(raw: string): string {
+    return raw || "Untitled document";
+  }
+
+  function clearNotesEditor(): void {
+    notesEditor?.destroy();
+    notesEditor = null;
+    notesEditorReadOnly = false;
+    notesSession = null;
+    notesEditing = false;
+    notesUncertain = false;
+    notesStatusEl = null;
+    notesSaveBtn = null;
+    notesVerifyBtn = null;
+    notesTitleInput = null;
+    notesDropNoticeEl = null;
+  }
+
+  function hasUnsavedNotes(): boolean {
+    if (!notesSession) return false;
+    return (
+      isDirty(notesSession) ||
+      notesSession.inFlight !== null ||
+      notesSession.status !== "clean" ||
+      notesUncertain
+    );
+  }
+
+  function notesGuardDescriptor(): NotesGuardDescriptor | null {
+    if (!notesSession || !hasUnsavedNotes()) return null;
+    return {
+      label: displayDocTitle(notesSession.draftTitle),
+      saveDisabled:
+        !!notesSession.inFlight ||
+        ["stale", "busy", "error"].includes(notesSession.status) ||
+        notesSession.baseRevision >= MAX_SUPPORTED_REVISION,
+      discardDisabled: !!notesSession.inFlight || notesUncertain,
+    };
+  }
+
+  function formatSharedNotice(notes: EntityNotesResponse): string | null {
+    if (notes.linkedEntityCount <= 1) return null;
+    const others = notes.linkedEntityCount - 1;
+    const noun = others === 1 ? "1 other entity" : `${others} other entities`;
+    if (!notes.sharedWith.length) {
+      return `Shared document, also linked to ${noun}. Editing here updates the same Write document.`;
+    }
+    const entityGroups = entityIdMap();
+    const names = notes.sharedWith.map(e =>
+      suffixed(e.label, e.id, entityGroups.get(e.label) ?? [e.id]),
+    );
+    const suffix =
+      others > notes.sharedWith.length
+        ? `${names.join(", ")}, and ${others - notes.sharedWith.length} more`
+        : names.join(", ");
+    return `Shared document, also linked to ${noun} (${suffix}). Editing here updates the same Write document.`;
+  }
+
+  function paintNotesControls(): void {
+    if (!notesSession) return;
+    const frozen = isNotesFrozen();
+    const readOnlyEditor =
+      frozen || notesVerifying || notesSession.baseRevision >= MAX_SUPPORTED_REVISION;
+    if (notesTitleInput) {
+      notesTitleInput.readOnly = readOnlyEditor;
+    }
+    if (notesEditor && readOnlyEditor !== notesEditorReadOnly) {
+      notesEditorReadOnly = readOnlyEditor;
+      notesEditor.dispatch({
+        effects: notesEditability.reconfigure(
+          readOnlyEditor ? [EditorState.readOnly.of(true), EditorView.editable.of(false)] : [],
+        ),
+      });
+    }
+    const labels: Record<SaveState["status"], string> = {
+      clean: "Saved",
+      dirty: "Unsaved",
+      saving: "Saving…",
+      stale:
+        "Changed elsewhere. Your draft is preserved in memory; copy any text before leaving.",
+      busy: "Database busy. Your draft is preserved.",
+      error: "Save could not be confirmed. Your draft is preserved.",
+    };
+    if (notesStatusEl) {
+      if (notesSession.baseRevision >= MAX_SUPPORTED_REVISION) {
+        notesStatusEl.textContent =
+          "Revision limit reached. Copy any unsaved draft; this document is read-only.";
+        notesStatusEl.dataset.severity = "warning";
+      } else if (notesUncertain) {
+        notesStatusEl.textContent =
+          "Save could not be confirmed. Your draft is preserved in memory; copy any text before leaving.";
+        notesStatusEl.dataset.severity = "warning";
+      } else if (notesSession.detail?.startsWith("notes_too_large")) {
+        notesStatusEl.textContent = notesSession.detail.replace(/^notes_too_large:\s*/, "");
+        notesStatusEl.dataset.severity = "warning";
+      } else if (notesSession.detail?.startsWith("mention_mismatch")) {
+        notesStatusEl.textContent =
+          "Links did not match the canonical reducer. Nothing was saved; your draft is preserved.";
+        notesStatusEl.dataset.severity = "warning";
+      } else {
+        notesStatusEl.textContent = labels[notesSession.status];
+        if (["stale", "busy", "error"].includes(notesSession.status)) {
+          notesStatusEl.dataset.severity = "warning";
+        } else {
+          delete notesStatusEl.dataset.severity;
+        }
+      }
+    }
+    if (notesSaveBtn) {
+      notesSaveBtn.disabled =
+        frozen ||
+        notesVerifying ||
+        notesSession.baseRevision >= MAX_SUPPORTED_REVISION ||
+        !isDirty(notesSession) ||
+        notesSession.inFlight !== null ||
+        ["stale", "error", "busy"].includes(notesSession.status);
+    }
+    if (notesVerifyBtn) {
+      notesVerifyBtn.hidden = notesSession.status !== "busy" || !notesUncertain;
+      notesVerifyBtn.disabled = frozen || notesVerifying;
+    }
+    const navBusy =
+      frozen ||
+      notesVerifying ||
+      !!notesSaving ||
+      notesSession.inFlight !== null;
+    const doneBtn = detailNotes.querySelector<HTMLButtonElement>("#codex-notes-done");
+    if (doneBtn) doneBtn.disabled = navBusy;
+    const openWriteBtn = detailNotes.querySelector<HTMLButtonElement>("#codex-notes-open-write");
+    if (openWriteBtn) openWriteBtn.disabled = navBusy;
+    if (notesDropNoticeEl) {
+      const drops = pendingDrops(notesSession);
+      if (drops.length) {
+        notesDropNoticeEl.hidden = false;
+        notesDropNoticeEl.textContent =
+          drops.length === 1
+            ? "1 entity link was removed by text edits. Undo to restore it, or save to confirm."
+            : `${drops.length} entity links were removed by text edits. Undo to restore them, or save to confirm.`;
+      } else {
+        notesDropNoticeEl.hidden = true;
+        notesDropNoticeEl.textContent = "";
+      }
+    }
+  }
+
+  async function verifyBusyNotes(): Promise<void> {
+    if (
+      !notesSession ||
+      notesSession.status !== "busy" ||
+      !notesUncertain ||
+      notesVerifying ||
+      isNotesFrozen()
+    ) {
+      return;
+    }
+    const identity = notesSession.sessionId;
+    const pageId = notesSession.pageId;
+    const token = options.activeToken();
+    const epoch = universeEpoch;
+    notesVerifying = true;
+    paintNotesControls();
+    try {
+      const page = await options.readPage(token, pageId);
+      if (
+        epoch === universeEpoch &&
+        options.activeToken() === token &&
+        notesSession &&
+        notesSession.sessionId === identity &&
+        page.revision !== null
+      ) {
+        notesSession = reconcileBusy(notesSession, {
+          sessionId: identity,
+          pageId: page.id,
+          doc: page.body,
+          title: page.title,
+          mentions: page.mentions,
+          revision: page.revision,
+        });
+        notesUncertain = notesSession.status !== "dirty";
+      }
+    } catch {
+      /* Preserve the draft and allow another verification. */
+    } finally {
+      if (epoch === universeEpoch) {
+        notesVerifying = false;
+        paintNotesControls();
+      }
+    }
+  }
+
+  async function saveNotes(fromGuard = false): Promise<boolean> {
+    if (notesVerifying || (!fromGuard && isNotesFrozen())) return false;
+    if (notesSaving) return notesSaving;
+    if (!notesSession || ["stale", "error", "busy"].includes(notesSession.status)) return false;
+    if (!isDirty(notesSession)) return true;
+
+    const bounds = checkNotesSaveBounds({
+      pageId: notesSession.pageId,
+      title: notesSession.draftTitle,
+      body: notesSession.draftDoc,
+      nextRevision: notesSession.baseRevision + 1,
+      mentions: notesSession.draftMentions,
+    });
+    if (!bounds.ok) {
+      notesSession = { ...notesSession, detail: `notes_too_large: ${bounds.message}` };
+      paintNotesControls();
+      return false;
+    }
+
+    let started;
+    try {
+      started = beginSave(notesSession);
+    } catch {
+      if (notesStatusEl) {
+        notesStatusEl.textContent = "This edit cannot be saved. Your draft is preserved.";
+        notesStatusEl.dataset.severity = "warning";
+      }
+      return false;
+    }
+    if (!started.ok) return false;
+    const request = started.request;
+    const token = options.activeToken();
+    const epoch = universeEpoch;
+    notesSession = started.state;
+    paintNotesControls();
+
+    notesSaving = (async () => {
+      try {
+        const response = await options.saveNotesPage({
+          universeToken: token,
+          pageId: request.pageId,
+          sessionId: request.sessionId,
+          requestId: request.requestId,
+          expectedRevision: request.expectedRevision,
+          title: request.titleChanged ? request.title : null,
+          edits: request.ops,
+          expectedBody: request.doc,
+          expectedMentions: request.mentions,
+        });
+        if (
+          epoch !== universeEpoch ||
+          options.activeToken() !== token ||
+          !notesSession ||
+          notesSession.sessionId !== request.sessionId
+        ) {
+          return false;
+        }
+        const outcome = applyReply(notesSession, {
+          status: "ok",
+          requestId: response.requestId,
+          sessionId: response.sessionId,
+          pageId: response.pageId,
+          doc: response.body,
+          title: response.title,
+          mentions: response.mentions,
+          revision: response.revision,
+        });
+        notesSession = outcome.ignored
+          ? {
+              ...outcome.state,
+              status: "error",
+              detail: "Save acknowledgement identity did not match.",
+            }
+          : outcome.state;
+        notesUncertain = !!outcome.ignored || !outcome.applied;
+        if (outcome.applied) {
+          if (currentNotes && currentNotes.page && currentNotes.page.id === response.pageId) {
+            currentNotes = {
+              ...currentNotes,
+              page: {
+                id: response.pageId,
+                title: response.title,
+                body: response.body,
+                revision: response.revision,
+                mentions: response.mentions,
+              },
+            };
+          }
+          if (request.titleChanged) {
+            entities = entities.map(e =>
+              e.pageId === response.pageId ? { ...e, primaryPageTitle: response.title } : e,
+            );
+            renderEntityList();
+            const sel = selectedEntityId ? entities.find(e => e.id === selectedEntityId) : null;
+            if (sel) renderDetailHeader(sel);
+            options.notifyPagesChanged({ id: response.pageId, title: response.title }, false);
+          }
+          notesEditor?.dispatch({});
+        }
+      } catch (error) {
+        if (
+          epoch !== universeEpoch ||
+          options.activeToken() !== token ||
+          !notesSession ||
+          notesSession.sessionId !== request.sessionId
+        ) {
+          return false;
+        }
+        const failure =
+          typeof error === "object" && error !== null
+            ? (error as Partial<NotesSaveResponse> & { kind?: unknown; message?: unknown })
+            : {};
+        if (
+          failure.pageId !== request.pageId ||
+          failure.sessionId !== request.sessionId ||
+          failure.requestId !== request.requestId
+        ) {
+          notesSession = {
+            ...notesSession,
+            status: "error",
+            detail: "Save outcome could not be identified.",
+          };
+          notesUncertain = true;
+          paintNotesControls();
+          return false;
+        }
+        const kind = String(failure.kind);
+        if (kind === "notes_too_large") {
+          notesSession = {
+            ...notesSession,
+            inFlight: null,
+            status: "dirty",
+            detail:
+              "notes_too_large: Notes exceed the inline size limit. Shorten the text or title to save in Codex.",
+          };
+          notesUncertain = false;
+          paintNotesControls();
+          return false;
+        }
+        const replyStatus = kind === "stale" ? "stale" : kind === "busy" ? "busy" : "error";
+        notesUncertain = replyStatus !== "stale";
+        notesSession = applyReply(notesSession, {
+          status: replyStatus,
+          requestId: request.requestId,
+          sessionId: request.sessionId,
+          pageId: request.pageId,
+          detail: kind === "mention_mismatch" ? `${kind}: ${String(failure.message ?? "")}` : kind,
+        }).state;
+        notesEditor?.dispatch({});
+        if (replyStatus === "busy") {
+          try {
+            const page = await options.readPage(token, request.pageId);
+            if (
+              epoch === universeEpoch &&
+              notesSession &&
+              notesSession.sessionId === request.sessionId &&
+              page.revision !== null
+            ) {
+              notesSession = reconcileBusy(notesSession, {
+                sessionId: request.sessionId,
+                pageId: page.id,
+                doc: page.body,
+                title: page.title,
+                mentions: page.mentions,
+                revision: page.revision,
+              });
+              notesUncertain = notesSession.status !== "dirty";
+            }
+          } catch {
+            /* Keep the busy state and draft. */
+          }
+        }
+      }
+      paintNotesControls();
+      return !!notesSession && notesSession.status === "clean" && !isDirty(notesSession);
+    })();
+    try {
+      return await notesSaving;
+    } finally {
+      notesSaving = null;
+      paintNotesControls();
+    }
+  }
+
+  async function guardNotesLeave(): Promise<"proceed" | "discard" | "cancel"> {
+    if (notesSaving || notesVerifying || notesCreating) return "cancel";
+    const desc = notesGuardDescriptor();
+    if (!desc) return "proceed";
+    const choice = await options.promptNotesGuard(desc);
+    if (choice === "keep") return "cancel";
+    if (choice === "discard") return "discard";
+    const saved = await saveNotes(true);
+    return saved ? "proceed" : "cancel";
+  }
+
+  function enterNotesEditMode(
+    entity: CodexEntityEntry,
+    notes: EntityNotesResponse,
+    focusEditor = true,
+  ): void {
+    if (isNotesFrozen()) return;
+    const page = notes.page;
+    if (!page || page.revision === null) return;
+    const writeState = options.inspectWritePage(page.id);
+    if (writeState === "held") {
+      renderNotesReadView(entity, notes);
+      return;
+    }
+    const bodyDecision = decideEditing(page.body, page.mentions.length);
+    const titleDecision = decideEditing(page.title, 0);
+    if (
+      !bodyDecision.editable ||
+      !titleDecision.editable ||
+      page.title.includes("\n") ||
+      page.revision >= MAX_SUPPORTED_REVISION
+    ) {
+      renderNotesReadView(entity, notes);
+      return;
+    }
+    if (writeState === "clean") {
+      options.releaseCleanWritePage(page.id);
+    }
+
+    clearNotesEditor();
+    notesEditing = true;
+    notesSession = openSession({
+      sessionId: crypto.randomUUID(),
+      pageId: page.id,
+      doc: page.body,
+      title: page.title,
+      revision: page.revision,
+      mentions: page.mentions,
+    });
+
+    detailNotes.replaceChildren();
+    const head = document.createElement("div");
+    head.className = "codex-notes-head";
+    const heading = document.createElement("h3");
+    heading.textContent = "Notes";
+    const actions = document.createElement("div");
+    actions.className = "codex-notes-actions";
+
+    const saveBtn = document.createElement("button");
+    saveBtn.id = "codex-notes-save";
+    saveBtn.type = "button";
+    saveBtn.className = "codex-notes-btn";
+    saveBtn.textContent = "Save notes";
+    saveBtn.addEventListener("click", () => {
+      void saveNotes();
+    });
+    notesSaveBtn = saveBtn;
+
+    const verifyBtn = document.createElement("button");
+    verifyBtn.id = "codex-notes-verify";
+    verifyBtn.type = "button";
+    verifyBtn.className = "codex-notes-btn secondary";
+    verifyBtn.textContent = "Retry verification";
+    verifyBtn.hidden = true;
+    verifyBtn.addEventListener("click", () => {
+      void verifyBusyNotes();
+    });
+    notesVerifyBtn = verifyBtn;
+
+    const doneBtn = document.createElement("button");
+    doneBtn.id = "codex-notes-done";
+    doneBtn.type = "button";
+    doneBtn.className = "codex-notes-btn secondary";
+    doneBtn.textContent = "Done";
+    doneBtn.addEventListener("click", () => {
+      void (async () => {
+        if (notesSaving || notesVerifying || notesCreating || isNotesFrozen()) return;
+        const epoch = universeEpoch;
+        notesTransitioning = true;
+        paintNotesControls();
+        try {
+          const decision = await guardNotesLeave();
+          if (decision === "cancel" || epoch !== universeEpoch) return;
+          clearNotesEditor();
+          const latest = entities.find(e => e.id === entity.id) ?? entity;
+          await loadSelectedNotes(latest);
+        } finally {
+          if (epoch === universeEpoch) {
+            notesTransitioning = false;
+            setControlsDisabled();
+            paintNotesControls();
+          }
+        }
+      })();
+    });
+
+    const openWriteBtn = document.createElement("button");
+    openWriteBtn.id = "codex-notes-open-write";
+    openWriteBtn.type = "button";
+    openWriteBtn.className = "codex-notes-btn secondary";
+    openWriteBtn.textContent = "Open in Write";
+    openWriteBtn.addEventListener("click", () => {
+      void options.requestSwitchToWritePage(page.id, formatEntityDisplay(entity));
+    });
+
+    actions.append(saveBtn, verifyBtn, doneBtn, openWriteBtn);
+    head.append(heading, actions);
+    detailNotes.append(head);
+
+    const sharedNotice = formatSharedNotice(notes);
+    if (sharedNotice) {
+      const sharedEl = document.createElement("p");
+      sharedEl.className = "codex-notes-shared";
+      sharedEl.textContent = sharedNotice;
+      detailNotes.append(sharedEl);
+    }
+
+    const titleRow = document.createElement("div");
+    titleRow.className = "codex-notes-title-row";
+    const titleLabel = document.createElement("label");
+    titleLabel.htmlFor = "codex-notes-title-input";
+    titleLabel.textContent = "Document title (shared with Write; independent of entity name)";
+    const titleIn = document.createElement("input");
+    titleIn.id = "codex-notes-title-input";
+    titleIn.type = "text";
+    titleIn.className = "codex-notes-title-input";
+    titleIn.autocomplete = "off";
+    titleIn.value = page.title;
+    titleIn.addEventListener("input", () => {
+      if (!notesSession) return;
+      if (titleIn.readOnly || isNotesFrozen()) {
+        titleIn.value = notesSession.draftTitle;
+        return;
+      }
+      try {
+        notesSession = recordTitleEdit(notesSession, titleIn.value);
+        if (notesSession.detail?.startsWith("notes_too_large")) {
+          notesSession = { ...notesSession, detail: null };
+        }
+        paintNotesControls();
+      } catch {
+        titleIn.value = notesSession.draftTitle;
+        if (notesStatusEl) {
+          notesStatusEl.textContent = "This title is not supported.";
+          notesStatusEl.dataset.severity = "warning";
+        }
+      }
+    });
+    notesTitleInput = titleIn;
+    titleRow.append(titleLabel, titleIn);
+    detailNotes.append(titleRow);
+
+    const editorHost = document.createElement("div");
+    editorHost.id = "codex-notes-editor";
+    editorHost.className = "codex-notes-editor-host";
+    detailNotes.append(editorHost);
+
+    const dropEl = document.createElement("p");
+    dropEl.className = "codex-notes-drop-notice";
+    dropEl.setAttribute("role", "status");
+    dropEl.hidden = true;
+    notesDropNoticeEl = dropEl;
+    detailNotes.append(dropEl);
+
+    const footer = document.createElement("div");
+    footer.className = "codex-notes-footer";
+    const statusLine = document.createElement("span");
+    statusLine.id = "codex-notes-status";
+    statusLine.className = "codex-notes-status";
+    statusLine.setAttribute("role", "status");
+    notesStatusEl = statusLine;
+    footer.append(statusLine);
+    detailNotes.append(footer);
+
+    notesEditor = new EditorView({
+      parent: editorHost,
+      state: EditorState.create({
+        doc: page.body,
+        extensions: [
+          mentionHistory(page.mentions),
+          mentionDecorationExtension(),
+          history(),
+          keymap.of([...defaultKeymap, ...historyKeymap]),
+          EditorView.lineWrapping,
+          notesEditability.of([]),
+        ],
+      }),
+      dispatchTransactions(transactions, view) {
+        if (
+          !notesSession ||
+          (transactions.some(tr => tr.docChanged || mentionEffects(tr).length > 0) &&
+            (isNotesFrozen() ||
+              notesVerifying ||
+              notesSession.baseRevision >= MAX_SUPPORTED_REVISION))
+        ) {
+          return;
+        }
+        let next = notesSession;
+        try {
+          for (const tr of transactions) next = recordTransaction(next, tr);
+          if (next.detail?.startsWith("notes_too_large")) {
+            next = { ...next, detail: null };
+          }
+        } catch {
+          if (notesStatusEl) {
+            notesStatusEl.textContent = "This edit is not supported; the draft was not changed.";
+            notesStatusEl.dataset.severity = "warning";
+          }
+          return;
+        }
+        notesSession = next;
+        view.update(transactions);
+        paintNotesControls();
+      },
+    });
+    paintNotesControls();
+    if (focusEditor) {
+      notesEditor.focus();
+    }
+  }
+
+  function renderNotesReadView(entity: CodexEntityEntry, notes: EntityNotesResponse): void {
+    clearNotesEditor();
+    detailNotes.replaceChildren();
+
+    const head = document.createElement("div");
+    head.className = "codex-notes-head";
+    const heading = document.createElement("h3");
+    heading.textContent = "Notes";
+    const actions = document.createElement("div");
+    actions.className = "codex-notes-actions";
+
+    if (notes.pageId === null) {
+      const startBtn = document.createElement("button");
+      startBtn.id = "codex-start-notes";
+      startBtn.type = "button";
+      startBtn.className = "codex-notes-btn";
+      startBtn.textContent = "Start notes";
+      startBtn.disabled = isWriteLocked() || notesTransitioning;
+      startBtn.addEventListener("click", () => {
+        void startNotesForEntity(entity);
+      });
+      actions.append(startBtn);
+      head.append(heading, actions);
+      detailNotes.append(head);
+
+      const emptyWrap = document.createElement("div");
+      emptyWrap.className = "codex-notes-empty";
+      const emptyText = document.createElement("p");
+      emptyText.className = "codex-notes-empty-text";
+      emptyText.textContent = "No notes yet.";
+      emptyWrap.append(emptyText);
+      detailNotes.append(emptyWrap);
+
+      const hint = document.createElement("p");
+      hint.className = "codex-notes-empty-hint";
+      hint.textContent =
+        "Start notes creates and attaches an empty document in this universe (also visible in Write). Cancelling later edits keeps the created document.";
+      detailNotes.append(hint);
+      return;
+    }
+
+    const pageId = notes.pageId;
+    const writeState = options.inspectWritePage(pageId);
+    const page = notes.page;
+    let readOnlyReason: string | null = null;
+    if (notes.tooLarge) {
+      readOnlyReason =
+        "This document exceeds the inline Codex notes size limit (2 MiB / wire cap) and cannot be displayed here. Open it in Write to read or edit.";
+    } else if (writeState === "held") {
+      readOnlyReason =
+        "This document has unsaved edits in Write. Save or discard them in Write, or switch to Write to continue editing.";
+    } else if (page) {
+      const bodyDecision = decideEditing(page.body, page.mentions.length);
+      const titleDecision = decideEditing(page.title, 0);
+      if (page.title.includes("\n")) {
+        readOnlyReason = "This document title contains line breaks and is read-only.";
+      } else if (!bodyDecision.editable) {
+        readOnlyReason = (
+          {
+            carriage_return: "This document contains carriage returns and is read-only.",
+            nul: "This document contains NUL and is read-only.",
+            unpaired_surrogate: "This document contains unsupported text and is read-only.",
+          } as const
+        )[bodyDecision.reason];
+      } else if (!titleDecision.editable) {
+        readOnlyReason = "This document title contains unsupported text and is read-only.";
+      } else if (page.revision === null || page.revision >= MAX_SUPPORTED_REVISION) {
+        readOnlyReason = "This document revision is not editable.";
+      }
+    }
+
+    if (writeState === "held") {
+      const switchBtn = document.createElement("button");
+      switchBtn.id = "codex-notes-switch-write";
+      switchBtn.type = "button";
+      switchBtn.className = "codex-notes-btn";
+      switchBtn.textContent = "Switch to Write";
+      switchBtn.addEventListener("click", () => {
+        void options.requestSwitchToWritePage(pageId, formatEntityDisplay(entity));
+      });
+      actions.append(switchBtn);
+    } else {
+      if (!readOnlyReason && page) {
+        const editBtn = document.createElement("button");
+        editBtn.id = "codex-edit-notes";
+        editBtn.type = "button";
+        editBtn.className = "codex-notes-btn";
+        editBtn.textContent = "Edit notes";
+        editBtn.addEventListener("click", () => {
+          enterNotesEditMode(entity, notes, true);
+        });
+        actions.append(editBtn);
+      }
+      const openWriteBtn = document.createElement("button");
+      openWriteBtn.id = "codex-notes-open-write";
+      openWriteBtn.type = "button";
+      openWriteBtn.className = "codex-notes-btn secondary";
+      openWriteBtn.textContent = "Open in Write";
+      openWriteBtn.addEventListener("click", () => {
+        void options.requestSwitchToWritePage(pageId, formatEntityDisplay(entity));
+      });
+      actions.append(openWriteBtn);
+    }
+
+    head.append(heading, actions);
+    detailNotes.append(head);
+
+    if (page) {
+      const docMeta = document.createElement("p");
+      docMeta.className = "codex-notes-doc-meta";
+      docMeta.textContent = `Document: ${displayDocTitle(page.title)} · Same document as in Write`;
+      detailNotes.append(docMeta);
+    }
+
+    const sharedNotice = formatSharedNotice(notes);
+    if (sharedNotice) {
+      const sharedEl = document.createElement("p");
+      sharedEl.className = "codex-notes-shared";
+      sharedEl.textContent = sharedNotice;
+      detailNotes.append(sharedEl);
+    }
+
+    if (readOnlyReason) {
+      const noticeEl = document.createElement("p");
+      noticeEl.className = "codex-notes-notice";
+      noticeEl.setAttribute("role", "status");
+      noticeEl.textContent = readOnlyReason;
+      detailNotes.append(noticeEl);
+    }
+
+    if (page) {
+      const prose = document.createElement("div");
+      prose.id = "codex-notes-prose";
+      prose.className = "codex-notes-prose";
+      renderProseWithMentions(prose, page.body, page.mentions);
+      detailNotes.append(prose);
+    }
+  }
+
+  async function startNotesForEntity(entity: CodexEntityEntry): Promise<void> {
+    if (!indexLoaded || isWriteLocked() || notesTransitioning) return;
+    const token = options.activeToken();
+    if (!token) return;
+    const epoch = universeEpoch;
+    const operationId = crypto.randomUUID();
+    const pageId = crypto.randomUUID();
+    const initialTitle = deriveInitialNotesTitle(entity.label);
+
+    notesCreating = true;
+    setControlsDisabled();
+
+    try {
+      const created = await options.createNotes({
+        universeToken: token,
+        operationId,
+        entityId: entity.id,
+        pageId,
+        title: initialTitle,
+      });
+      if (epoch !== universeEpoch || options.activeToken() !== token) return;
+      if (
+        created.entityId !== entity.id ||
+        created.page.id !== pageId ||
+        created.page.title !== initialTitle ||
+        created.page.body !== "" ||
+        created.page.revision !== 0 ||
+        created.page.mentions.length !== 0
+      ) {
+        recordIntegrityAnomaly(
+          `Integrity anomaly: acknowledgment for notes creation on "${entity.label}" did not match the submitted document. Writes remain locked for this session; reopen or inspect the database.`,
+        );
+        return;
+      }
+
+      entities = entities.map(e =>
+        e.id === entity.id
+          ? { ...e, pageId: created.page.id, primaryPageTitle: created.page.title }
+          : e,
+      );
+      options.notifyPagesChanged({ id: created.page.id, title: created.page.title }, true);
+      renderEntityList();
+      const updatedEntity = entities.find(e => e.id === entity.id) ?? entity;
+      if (selectedEntityId === entity.id && options.isCodexActive()) {
+        renderDetailHeader(updatedEntity);
+        const notesData: EntityNotesResponse = {
+          entityId: entity.id,
+          pageId: created.page.id,
+          linkedEntityCount: 1,
+          sharedWith: [],
+          page: created.page,
+          tooLarge: false,
+        };
+        currentNotes = notesData;
+        entryStatusEl.textContent = `Created and attached document "${displayDocTitle(created.page.title)}".`;
+        delete entryStatusEl.dataset.severity;
+        enterNotesEditMode(updatedEntity, notesData, true);
+      }
+    } catch (error) {
+      if (epoch !== universeEpoch || options.activeToken() !== token) return;
+      const kind = errorKind(error);
+      if (kind === "page_already_associated") {
+        entryStatusEl.textContent =
+          "This entity already has an associated document. Reloading notes.";
+        delete entryStatusEl.dataset.severity;
+        await refreshIndex(entity.id);
+      } else if (isDefiniteNonCommit(error)) {
+        entryStatusEl.textContent = describeKnowledgeError(error, `Notes for ${entity.label}`);
+        entryStatusEl.dataset.severity = "warning";
+      } else {
+        const notice = `Could not confirm whether notes for "${entity.label}" were created. Use Verify write before making more changes.`;
+        pendingNotesCreate = {
+          token,
+          epoch,
+          operationId,
+          entityId: entity.id,
+          pageId,
+          expectedTitle: initialTitle,
+          entityLabel: entity.label,
+          notice,
+        };
+        statusEl.textContent = notice;
+      }
+    } finally {
+      if (epoch === universeEpoch) {
+        notesCreating = false;
+        setControlsDisabled();
+      }
+    }
+  }
+
+  async function verifyNotesCreate(): Promise<void> {
+    if (!pendingNotesCreate || verifyingWrite || loadingIndex || options.isExternalTransitioning()) return;
+    const pending = pendingNotesCreate;
+    if (options.activeToken() !== pending.token || universeEpoch !== pending.epoch) {
+      pendingNotesCreate = null;
+      setControlsDisabled();
+      return;
+    }
+    verifyingWrite = true;
+    setControlsDisabled();
+    let reloadAfter: { entityId: string; status: string } | null = null;
+    try {
+      const response = await options.reconcileNotesCreate({
+        universeToken: pending.token,
+        operationId: pending.operationId,
+        entityId: pending.entityId,
+        pageId: pending.pageId,
+      });
+      if (universeEpoch !== pending.epoch || options.activeToken() !== pending.token) return;
+      if (response.operationId !== pending.operationId) {
+        pendingNotesCreate = null;
+        recordIntegrityAnomaly(
+          "Integrity anomaly: reconciliation operation ID did not match the pending notes creation. Writes remain locked for this session.",
+        );
+        return;
+      }
+      if (!response.entityExists) {
+        pendingNotesCreate = null;
+        recordIntegrityAnomaly(
+          `Integrity anomaly: entity "${pending.entityLabel}" is missing during notes verification. Writes remain locked for this session.`,
+        );
+        return;
+      }
+      if (response.entityPageId === pending.pageId) {
+        if (!response.page || response.page.id !== pending.pageId) {
+          pendingNotesCreate = null;
+          recordIntegrityAnomaly(
+            `Integrity anomaly: entity "${pending.entityLabel}" references an unreadable or missing notes page. Writes remain locked for this session.`,
+          );
+          return;
+        }
+        if (response.page.revision === 0) {
+          const exactInitial =
+            response.page.bodyIsEmpty &&
+            response.page.mentionCount === 0 &&
+            response.page.titleIfInitial === pending.expectedTitle;
+          if (!exactInitial) {
+            pendingNotesCreate = null;
+            recordIntegrityAnomaly(
+              `Integrity anomaly: initial notes page for "${pending.entityLabel}" does not match the submitted title or empty state. Writes remain locked for this session.`,
+            );
+            return;
+          }
+          pendingNotesCreate = null;
+          reloadAfter = {
+            entityId: pending.entityId,
+            status: `Confirmed notes document for "${pending.entityLabel}" was created.`,
+          };
+        } else {
+          pendingNotesCreate = null;
+          reloadAfter = {
+            entityId: pending.entityId,
+            status: `Confirmed notes document is attached to "${pending.entityLabel}" (modified after creation; initial content could not be re-verified).`,
+          };
+        }
+      } else if (response.entityPageId === null) {
+        if (response.page !== null) {
+          pendingNotesCreate = null;
+          recordIntegrityAnomaly(
+            `Integrity anomaly: notes page was found without entity association for "${pending.entityLabel}". Writes remain locked for this session.`,
+          );
+          return;
+        }
+        if (response.finalized) {
+          pendingNotesCreate = null;
+          statusEl.textContent = `Verified: notes document for "${pending.entityLabel}" was not created. You may click Start notes to try again.`;
+          entryStatusEl.textContent = statusEl.textContent;
+          delete entryStatusEl.dataset.severity;
+        } else {
+          pending.notice = `Verification could not finalize notes creation for "${pending.entityLabel}". Use Verify write to try again.`;
+          statusEl.textContent = pending.notice;
+        }
+      } else {
+        if (response.page !== null) {
+          pendingNotesCreate = null;
+          recordIntegrityAnomaly(
+            `Integrity anomaly: both the attempted notes page and a competing association exist for "${pending.entityLabel}". Writes remain locked for this session.`,
+          );
+          return;
+        }
+        if (response.finalized) {
+          pendingNotesCreate = null;
+          reloadAfter = {
+            entityId: pending.entityId,
+            status: `Another document is already associated with "${pending.entityLabel}". Showing the existing document.`,
+          };
+        } else {
+          pending.notice = `Verification could not finalize notes creation for "${pending.entityLabel}". Use Verify write to try again.`;
+          statusEl.textContent = pending.notice;
+        }
+      }
+    } catch (error) {
+      if (universeEpoch !== pending.epoch || options.activeToken() !== pending.token) return;
+      const kind = errorKind(error);
+      pending.notice =
+        kind === "busy"
+          ? `Database is busy; notes creation for "${pending.entityLabel}" is still unconfirmed. Use Verify write to try again.`
+          : `Verification could not read the database; notes creation for "${pending.entityLabel}" is still unconfirmed. Use Verify write to try again.`;
+      statusEl.textContent = pending.notice;
+    } finally {
+      if (universeEpoch === pending.epoch) {
+        verifyingWrite = false;
+        setControlsDisabled();
+      }
+    }
+    if (reloadAfter && universeEpoch === pending.epoch && options.activeToken() === pending.token) {
+      await refreshIndex(reloadAfter.entityId, reloadAfter.status);
+    }
+  }
+
+  async function loadSelectedNotes(entity: CodexEntityEntry): Promise<void> {
+    const token = options.activeToken();
+    if (!token || !options.isCodexActive()) return;
+    const reqVersion = ++notesVersion;
+    const epoch = universeEpoch;
+    clearNotesEditor();
+    currentNotes = null;
+    detailNotes.replaceChildren();
+    const loadingMsg = document.createElement("p");
+    loadingMsg.setAttribute("role", "status");
+    loadingMsg.className = "codex-detail-placeholder";
+    loadingMsg.textContent = "Loading notes…";
+    detailNotes.append(loadingMsg);
+    try {
+      const data = await options.loadNotes(token, entity.id);
+      if (
+        reqVersion !== notesVersion ||
+        epoch !== universeEpoch ||
+        options.activeToken() !== token ||
+        !options.isCodexActive() ||
+        selectedEntityId !== entity.id
+      ) {
+        return;
+      }
+      if (data.entityId !== entity.id) throw new Error("Notes entity identity mismatch");
+      currentNotes = data;
+      renderNotesReadView(entity, data);
+    } catch (error) {
+      if (
+        reqVersion !== notesVersion ||
+        epoch !== universeEpoch ||
+        options.activeToken() !== token ||
+        !options.isCodexActive() ||
+        selectedEntityId !== entity.id
+      ) {
+        return;
+      }
+      currentNotes = null;
+      detailNotes.replaceChildren();
+      const errBox = document.createElement("div");
+      errBox.className = "codex-detail-error";
+      const errMsg = document.createElement("p");
+      errMsg.setAttribute("role", "alert");
+      const kind = errorKind(error);
+      errMsg.textContent =
+        kind === "busy"
+          ? "Database is busy; notes could not be read right now."
+          : kind === "entity_missing"
+            ? "This entity could not be found. Refresh Codex to update."
+            : "Notes could not be read. Try again.";
+      const retry = document.createElement("button");
+      retry.type = "button";
+      retry.textContent = "Retry notes";
+      retry.addEventListener("click", () => {
+        void loadSelectedNotes(entity);
+      });
+      errBox.append(errMsg, retry);
+      detailNotes.append(errBox);
+    }
   }
 
   async function loadSelectedContext(
@@ -843,11 +2056,27 @@ export function createCodexController(options: {
   }
 
   async function selectEntity(entityId: string): Promise<void> {
+    if (entityId === selectedEntityId) return;
+    if (notesSaving || notesVerifying || notesCreating || isNotesFrozen()) return;
     const entity = entities.find(entry => entry.id === entityId);
     if (!entity) return;
-    selectedEntityId = entity.id;
-    renderEntityList();
-    await loadSelectedContext(entity);
+    const epoch = universeEpoch;
+    notesTransitioning = true;
+    paintNotesControls();
+    try {
+      const decision = await guardNotesLeave();
+      if (decision === "cancel" || epoch !== universeEpoch) return;
+      clearNotesEditor();
+      selectedEntityId = entity.id;
+      renderEntityList();
+      await Promise.all([loadSelectedNotes(entity), loadSelectedContext(entity)]);
+    } finally {
+      if (epoch === universeEpoch) {
+        notesTransitioning = false;
+        setControlsDisabled();
+        paintNotesControls();
+      }
+    }
   }
 
   function renderAll(): void {
@@ -914,7 +2143,10 @@ export function createCodexController(options: {
       }
 
       const targetSelectId = preferSelectId ?? reconciledEntityId;
-      if (targetSelectId && entities.some(e => e.id === targetSelectId)) {
+      // Never auto-switch selection away from an entity with an active unsaved
+      // notes draft (e.g. after New entity or Refresh Codex reconciliation).
+      if (targetSelectId && entities.some(e => e.id === targetSelectId) && !(hasUnsavedNotes() && selectedEntityId && selectedEntityId !== targetSelectId)) {
+        const changedSelection = selectedEntityId !== targetSelectId;
         selectedEntityId = targetSelectId;
         const createdEntity = entities.find(e => e.id === targetSelectId)!;
         const matchesCurrentFilter = filteredEntities().some(e => e.id === targetSelectId);
@@ -925,7 +2157,11 @@ export function createCodexController(options: {
         }
         renderAll();
         if (options.isCodexActive()) {
-          await loadSelectedContext(createdEntity);
+          if (changedSelection || !notesEditing) {
+            await Promise.all([loadSelectedNotes(createdEntity), loadSelectedContext(createdEntity)]);
+          } else {
+            await loadSelectedContext(createdEntity);
+          }
         }
       } else {
         if (selectedEntityId && !entities.some(e => e.id === selectedEntityId)) {
@@ -934,7 +2170,13 @@ export function createCodexController(options: {
         renderAll();
         if (selectedEntityId && options.isCodexActive()) {
           const current = entities.find(e => e.id === selectedEntityId);
-          if (current) await loadSelectedContext(current);
+          if (current) {
+            if (!notesEditing) {
+              await Promise.all([loadSelectedNotes(current), loadSelectedContext(current)]);
+            } else {
+              await loadSelectedContext(current);
+            }
+          }
         }
       }
     } catch (error) {
@@ -1041,6 +2283,7 @@ export function createCodexController(options: {
   });
 
   refreshButton.addEventListener("click", () => {
+    if (options.isExternalTransitioning()) return;
     void refreshIndex();
   });
 
@@ -1801,7 +3044,12 @@ export function createCodexController(options: {
   });
 
   verifyWriteButton.addEventListener("click", () => {
-    void verifyKnowledgeWrite();
+    if (options.isExternalTransitioning()) return;
+    if (pendingNotesCreate) {
+      void verifyNotesCreate();
+    } else {
+      void verifyKnowledgeWrite();
+    }
   });
 
   propForm.addEventListener("submit", event => {
@@ -2097,20 +3345,22 @@ export function createCodexController(options: {
   });
 
   return {
-    async activate(token: string): Promise<void> {
+    async activate(token: string, initialStatus?: string): Promise<void> {
       if (!token) return;
       if (loadedToken !== token) {
         indexLoaded = false;
       }
-      await refreshIndex();
+      await refreshIndex(undefined, initialStatus);
     },
     deactivate(): void {
       contextVersion++;
+      notesVersion++;
     },
     resetForUniverse(_token: string): void {
       universeEpoch++;
       indexVersion++;
       contextVersion++;
+      notesVersion++;
       propDialogSeq++;
       factDialogSeq++;
       loadedToken = "";
@@ -2121,14 +3371,22 @@ export function createCodexController(options: {
       typeFilter = "__all__";
       selectedEntityId = null;
       currentContext = null;
+      currentNotes = null;
+      clearNotesEditor();
+      detailNotes.replaceChildren();
       indexLoaded = false;
       loadingIndex = false;
       creatingType = false;
       creatingEntity = false;
       authoringWrite = false;
       verifyingWrite = false;
+      notesCreating = false;
+      notesVerifying = false;
+      notesTransitioning = false;
+      notesSaving = null;
       pendingCreate = null;
       pendingKnowledgeWrite = null;
+      pendingNotesCreate = null;
       integrityAnomaly = null;
       pendingRefreshAfterWrite = null;
       propTargetEntity = null;
@@ -2163,6 +3421,10 @@ export function createCodexController(options: {
         creatingEntity ||
         authoringWrite ||
         verifyingWrite ||
+        notesCreating ||
+        notesVerifying ||
+        notesTransitioning ||
+        !!notesSaving ||
         typeDialog.open ||
         entityDialog.open ||
         propDialog.open ||
@@ -2170,7 +3432,48 @@ export function createCodexController(options: {
       );
     },
     hasInFlightWrite(): boolean {
-      return creatingType || creatingEntity || authoringWrite || verifyingWrite;
+      return (
+        creatingType ||
+        creatingEntity ||
+        authoringWrite ||
+        verifyingWrite ||
+        notesCreating ||
+        notesVerifying ||
+        !!notesSaving
+      );
+    },
+    hasUnsavedNotes,
+    notesGuardDescriptor,
+    saveNotes,
+    commitDiscardNotes(): void {
+      clearNotesEditor();
+    },
+    closeCleanNotesEditor(): void {
+      if (notesEditing && !hasUnsavedNotes()) {
+        clearNotesEditor();
+      }
+    },
+    syncExternalTransition(): void {
+      setControlsDisabled();
+      paintNotesControls();
+    },
+    showNotesNotice(message: string): void {
+      if (notesStatusEl) {
+        notesStatusEl.textContent = message;
+        notesStatusEl.dataset.severity = "warning";
+      } else {
+        entryStatusEl.textContent = message;
+        entryStatusEl.dataset.severity = "warning";
+      }
+    },
+    handleCtrlS(): boolean {
+      if (!notesEditing || !notesSession || isNotesFrozen()) return false;
+      void saveNotes();
+      return true;
+    },
+    unresolvedNotesSwitchWarning(): string | null {
+      if (!pendingNotesCreate) return null;
+      return `${pendingNotesCreate.notice} Switching universes ends verification for this session without durable recovery. Switch universe anyway?`;
     },
     unresolvedCloseWarning(): string | null {
       const notice = persistentLockNotice();

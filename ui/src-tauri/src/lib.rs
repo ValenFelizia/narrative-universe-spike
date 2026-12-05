@@ -5,8 +5,9 @@ use std::sync::Mutex;
 use narrative_universe::{
     apply_mention_edit, validate_codex_label, Assertion, AssertionId, Canon, Cardinality,
     Definition, DefinitionId, DefinitionLabel, Entity, EntityId, EntityType, Error, Mention,
-    MentionEdit, MentionId, Owner, Page, PageEdit, PageId, PageRevision, PageSummary, Provenance,
-    Store, TypeId, ValidationReason, Value, ValueClass,
+    MentionEdit, MentionId, NotesPageData, Owner, Page, PageEdit, PageId, PageRevision,
+    PageSummary, Provenance, Store, TypeId, ValidationReason, Value, ValueClass,
+    MAX_NOTES_BODY_BYTES, MAX_NOTES_MENTIONS, MAX_NOTES_TITLE_BYTES, MAX_NOTES_WIRE_BYTES,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, Manager, State};
@@ -50,6 +51,8 @@ enum BridgeError {
     ValueMismatch,
     OperationCancelled,
     ContextTooLarge,
+    PageAlreadyAssociated,
+    NotesTooLarge,
     ReadFailed,
     StateUnavailable,
     Stale,
@@ -133,6 +136,7 @@ struct CodexEntityEntry {
     label: String,
     type_id: Option<String>,
     type_label: Option<String>,
+    page_id: Option<String>,
     primary_page_title: Option<String>,
 }
 
@@ -172,7 +176,7 @@ enum SaveOp {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct SaveRequest {
     universe_token: String,
     page_id: String,
@@ -394,6 +398,7 @@ fn codex_entries(store: &Store) -> Result<CodexIndex, BridgeError> {
                 label: entity.label,
                 type_id: entity.type_id.map(|id| id.as_str().to_owned()),
                 type_label: entity.type_label,
+                page_id: entity.page_id.map(|id| id.as_str().to_owned()),
                 primary_page_title: entity.primary_page_title,
             })
             .collect(),
@@ -504,6 +509,7 @@ fn create_entity_active(
         label: created.label,
         type_id: created.type_id.map(|tid| tid.as_str().to_owned()),
         type_label,
+        page_id: None,
         primary_page_title: None,
     })
 }
@@ -1519,6 +1525,343 @@ fn entity_context(
     context_active(&active, &universe_token, &entity_id)
 }
 
+const MAX_NOTES_PAGE_WIRE_BYTES: usize = MAX_NOTES_WIRE_BYTES - 65_536;
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct SharedEntityEntry {
+    id: String,
+    label: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EntityNotesResponse {
+    entity_id: String,
+    page_id: Option<String>,
+    linked_entity_count: usize,
+    shared_with: Vec<SharedEntityEntry>,
+    page: Option<PageContent>,
+    too_large: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CreateEntityNotesRequest {
+    universe_token: String,
+    operation_id: String,
+    entity_id: String,
+    page_id: String,
+    title: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EntityNotesCreated {
+    entity_id: String,
+    page: PageContent,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ReconcileEntityNotesCreateRequest {
+    universe_token: String,
+    operation_id: String,
+    entity_id: String,
+    page_id: String,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct ReconciledPageProbe {
+    id: String,
+    revision: Option<i64>,
+    body_is_empty: bool,
+    mention_count: usize,
+    title_if_initial: Option<String>,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct ReconcileEntityNotesCreateResponse {
+    operation_id: String,
+    finalized: bool,
+    entity_exists: bool,
+    entity_page_id: Option<String>,
+    page: Option<ReconciledPageProbe>,
+}
+
+fn decimal_u64_len(mut n: u64) -> usize {
+    let mut len = 1usize;
+    while n >= 10 {
+        n /= 10;
+        len += 1;
+    }
+    len
+}
+
+fn wire_mention_wire_bytes(m: &WireMention) -> Option<usize> {
+    // {"id":,"entityId":,"startUtf16":,"endUtf16":}
+    45usize
+        .checked_add(json_str_wire_bytes(&m.id)?)?
+        .checked_add(json_str_wire_bytes(&m.entity_id)?)?
+        .checked_add(decimal_u64_len(u64::from(m.start_utf16)))?
+        .checked_add(decimal_u64_len(u64::from(m.end_utf16)))
+}
+
+fn page_content_wire_bytes(page: &PageContent) -> Option<usize> {
+    // {"id":,"title":,"body":,"revision":,"mentions":[]}
+    let rev_bytes = match page.revision {
+        Some(r) if r >= 0 => decimal_u64_len(r as u64),
+        Some(_) => return None,
+        None => 4,
+    };
+    48usize
+        .checked_add(json_str_wire_bytes(&page.id)?)?
+        .checked_add(json_str_wire_bytes(&page.title)?)?
+        .checked_add(json_str_wire_bytes(&page.body)?)?
+        .checked_add(rev_bytes)?
+        .checked_add(json_array_wire_bytes(
+            &page.mentions,
+            wire_mention_wire_bytes,
+        )?)
+}
+
+fn shared_entity_wire_bytes(entry: &SharedEntityEntry) -> Option<usize> {
+    // {"id":,"label":}
+    16usize
+        .checked_add(json_str_wire_bytes(&entry.id)?)?
+        .checked_add(json_str_wire_bytes(&entry.label)?)
+}
+
+fn notes_response_wire_bytes(dto: &EntityNotesResponse) -> Option<usize> {
+    // {"entityId":,"pageId":,"linkedEntityCount":,"sharedWith":[],"page":,"tooLarge":}
+    let page_bytes = match &dto.page {
+        Some(p) => page_content_wire_bytes(p)?,
+        None => 4,
+    };
+    let too_large = if dto.too_large { 4 } else { 5 };
+    78usize
+        .checked_add(json_str_wire_bytes(&dto.entity_id)?)?
+        .checked_add(json_opt_str_wire_bytes(dto.page_id.as_deref())?)?
+        .checked_add(decimal_u64_len(dto.linked_entity_count as u64))?
+        .checked_add(json_array_wire_bytes(
+            &dto.shared_with,
+            shared_entity_wire_bytes,
+        )?)?
+        .checked_add(page_bytes)?
+        .checked_add(too_large)
+}
+
+fn validate_notes_title(raw: &str) -> Result<(), BridgeError> {
+    if raw.len() > MAX_NOTES_TITLE_BYTES || raw.contains(['\r', '\n', '\0']) {
+        return Err(BridgeError::InvalidInput);
+    }
+    Ok(())
+}
+
+fn page_content_from_doc(doc: narrative_universe::PageDocument) -> PageContent {
+    PageContent {
+        id: doc.id.as_str().to_owned(),
+        title: doc.title,
+        body: doc.body.body,
+        revision: (doc.revision.as_i64() <= MAX_JS_REVISION).then_some(doc.revision.as_i64()),
+        mentions: wire_mentions(&doc.body.mentions),
+    }
+}
+
+fn read_entity_notes_active(
+    active: &Option<ActiveUniverse>,
+    token: &str,
+    entity_id: &str,
+) -> Result<EntityNotesResponse, BridgeError> {
+    let store = active_store(active, token)?;
+    let id = EntityId::parse(entity_id).map_err(|_| BridgeError::EntityMissing)?;
+    let notes = store.entity_page_notes(&id).map_err(|error| match error {
+        Error::Validation {
+            reason: ValidationReason::NotFound,
+            ..
+        } => BridgeError::EntityMissing,
+        Error::Busy => BridgeError::Busy,
+        Error::Io { .. } => BridgeError::Io,
+        other => map_read_error(other, false),
+    })?;
+    let shared_with: Vec<SharedEntityEntry> = notes
+        .shared_with
+        .into_iter()
+        .map(|entry| SharedEntityEntry {
+            id: entry.id.as_str().to_owned(),
+            label: entry.label,
+        })
+        .collect();
+    let page_id = notes.page_id.map(|pid| pid.as_str().to_owned());
+    let (page, too_large) = match notes.page {
+        NotesPageData::None => (None, false),
+        NotesPageData::TooLarge => (None, true),
+        NotesPageData::Loaded(doc) => (Some(page_content_from_doc(doc)), false),
+    };
+    let dto = EntityNotesResponse {
+        entity_id: notes.entity_id.as_str().to_owned(),
+        page_id: page_id.clone(),
+        linked_entity_count: notes.linked_entity_count,
+        shared_with,
+        page,
+        too_large,
+    };
+    if !dto.too_large
+        && notes_response_wire_bytes(&dto).is_none_or(|len| len > MAX_NOTES_WIRE_BYTES)
+    {
+        return Ok(EntityNotesResponse {
+            entity_id: dto.entity_id,
+            page_id,
+            linked_entity_count: dto.linked_entity_count,
+            shared_with: dto.shared_with,
+            page: None,
+            too_large: true,
+        });
+    }
+    Ok(dto)
+}
+
+#[tauri::command(async)]
+fn read_entity_notes(
+    universe_token: String,
+    entity_id: String,
+    state: State<'_, DesktopState>,
+) -> Result<EntityNotesResponse, BridgeError> {
+    let active = state
+        .store
+        .lock()
+        .map_err(|_| BridgeError::StateUnavailable)?;
+    read_entity_notes_active(&active, &universe_token, &entity_id)
+}
+
+fn create_entity_notes_active(
+    active: &mut Option<ActiveUniverse>,
+    request: CreateEntityNotesRequest,
+) -> Result<EntityNotesCreated, BridgeError> {
+    let universe = active.as_mut().ok_or(BridgeError::UniverseNotOpen)?;
+    if universe.token != request.universe_token {
+        return Err(BridgeError::UniverseChanged);
+    }
+    let op_id = parse_operation_id(&request.operation_id)?;
+    if universe.cancelled_ops.contains(&op_id) {
+        return Err(BridgeError::OperationCancelled);
+    }
+    let entity_id = EntityId::parse(&request.entity_id).map_err(|_| BridgeError::InvalidInput)?;
+    let page_id = PageId::parse(&request.page_id).map_err(|_| BridgeError::InvalidInput)?;
+    validate_notes_title(&request.title)?;
+    let created = universe
+        .store
+        .create_entity_page(
+            &entity_id,
+            Page {
+                id: page_id,
+                title: request.title,
+                body: String::new(),
+            },
+        )
+        .map_err(|error| match error {
+            Error::Validation {
+                reason: ValidationReason::EntityAlreadyHasPage,
+                ..
+            } => BridgeError::PageAlreadyAssociated,
+            Error::Validation {
+                reason: ValidationReason::NotFound,
+                ..
+            } => BridgeError::EntityMissing,
+            other => codex_knowledge_write_error(other),
+        })?;
+    Ok(EntityNotesCreated {
+        entity_id: entity_id.as_str().to_owned(),
+        page: page_content_from_doc(created),
+    })
+}
+
+#[tauri::command(async)]
+fn create_entity_notes(
+    request: CreateEntityNotesRequest,
+    state: State<'_, DesktopState>,
+) -> Result<EntityNotesCreated, BridgeError> {
+    let mut active = state
+        .store
+        .lock()
+        .map_err(|_| BridgeError::StateUnavailable)?;
+    create_entity_notes_active(&mut active, request)
+}
+
+fn reconcile_entity_notes_create_active(
+    active: &mut Option<ActiveUniverse>,
+    request: ReconcileEntityNotesCreateRequest,
+) -> Result<ReconcileEntityNotesCreateResponse, BridgeError> {
+    let universe = active.as_mut().ok_or(BridgeError::UniverseNotOpen)?;
+    if universe.token != request.universe_token {
+        return Err(BridgeError::UniverseChanged);
+    }
+    let op_id = parse_operation_id(&request.operation_id)?;
+    let entity_id = EntityId::parse(&request.entity_id).map_err(|_| BridgeError::InvalidInput)?;
+    let page_id = PageId::parse(&request.page_id).map_err(|_| BridgeError::InvalidInput)?;
+    // Fence the operation under the store mutex before probing SQLite so any
+    // delayed original request is rejected before touching SQLite.
+    universe.cancelled_ops.insert(op_id.clone());
+    let probe = universe
+        .store
+        .probe_entity_page(&entity_id, &page_id)
+        .map_err(|error| match error {
+            Error::Busy => BridgeError::Busy,
+            Error::Io { .. } => BridgeError::Io,
+            other => map_read_error(other, false),
+        })?;
+    Ok(ReconcileEntityNotesCreateResponse {
+        operation_id: op_id,
+        finalized: true,
+        entity_exists: probe.entity_exists,
+        entity_page_id: probe.entity_page_id.map(|id| id.as_str().to_owned()),
+        page: probe.page.map(|p| ReconciledPageProbe {
+            id: p.id.as_str().to_owned(),
+            revision: (p.revision.as_i64() <= MAX_JS_REVISION).then_some(p.revision.as_i64()),
+            body_is_empty: p.body_is_empty,
+            mention_count: p.mention_count,
+            title_if_initial: p.title_if_initial,
+        }),
+    })
+}
+
+#[tauri::command(async)]
+fn reconcile_entity_notes_create(
+    request: ReconcileEntityNotesCreateRequest,
+    state: State<'_, DesktopState>,
+) -> Result<ReconcileEntityNotesCreateResponse, BridgeError> {
+    let mut active = state
+        .store
+        .lock()
+        .map_err(|_| BridgeError::StateUnavailable)?;
+    reconcile_entity_notes_create_active(&mut active, request)
+}
+
+#[tauri::command(async)]
+fn save_entity_notes(
+    request: SaveRequest,
+    state: State<'_, DesktopState>,
+) -> Result<SaveResponse, SaveFailure> {
+    let identity = (
+        request.page_id.clone(),
+        request.session_id.clone(),
+        request.request_id,
+    );
+    let result = state
+        .store
+        .lock()
+        .map_err(|_| BridgeError::StateUnavailable)
+        .and_then(|mut active| save_active_with_policy(&mut active, request, true));
+    result.map_err(|kind| SaveFailure {
+        page_id: identity.0,
+        session_id: identity.1,
+        request_id: identity.2,
+        kind,
+    })
+}
+
 #[tauri::command(async)]
 fn save_page(
     request: SaveRequest,
@@ -1533,7 +1876,7 @@ fn save_page(
         .store
         .lock()
         .map_err(|_| BridgeError::StateUnavailable)
-        .and_then(|mut active| save_active(&mut active, request));
+        .and_then(|mut active| save_active_with_policy(&mut active, request, false));
     result.map_err(|kind| SaveFailure {
         page_id: identity.0,
         session_id: identity.1,
@@ -1542,18 +1885,36 @@ fn save_page(
     })
 }
 
+#[cfg(test)]
 fn save_active(
     active: &mut Option<ActiveUniverse>,
     request: SaveRequest,
+) -> Result<SaveResponse, BridgeError> {
+    save_active_with_policy(active, request, false)
+}
+
+fn save_active_with_policy(
+    active: &mut Option<ActiveUniverse>,
+    request: SaveRequest,
+    enforce_notes_bounds: bool,
 ) -> Result<SaveResponse, BridgeError> {
     let universe = active.as_mut().ok_or(BridgeError::UniverseNotOpen)?;
     if universe.token != request.universe_token {
         return Err(BridgeError::UniverseChanged);
     }
-    save_to_store(&mut universe.store, request)
+    save_to_store_with_policy(&mut universe.store, request, enforce_notes_bounds)
 }
 
+#[cfg(test)]
 fn save_to_store(store: &mut Store, request: SaveRequest) -> Result<SaveResponse, BridgeError> {
+    save_to_store_with_policy(store, request, false)
+}
+
+fn save_to_store_with_policy(
+    store: &mut Store,
+    request: SaveRequest,
+    enforce_notes_bounds: bool,
+) -> Result<SaveResponse, BridgeError> {
     if request.expected_revision < 0
         || request.expected_revision >= MAX_JS_REVISION
         || request.request_id > MAX_JS_REVISION as u64
@@ -1579,6 +1940,10 @@ fn save_to_store(store: &mut Store, request: SaveRequest) -> Result<SaveResponse
         return Err(BridgeError::InvalidInput);
     }
     let mut edits: Vec<PageEdit> = Vec::with_capacity(request.edits.len() + 1);
+    let resulting_title = request
+        .title
+        .clone()
+        .unwrap_or_else(|| current.title.clone());
     if let Some(title) = request.title {
         edits.push(PageEdit::SetTitle { title });
     }
@@ -1661,6 +2026,32 @@ fn save_to_store(store: &mut Store, request: SaveRequest) -> Result<SaveResponse
     }
     if predicted.body != request.expected_body {
         return Err(BridgeError::BodyMismatch);
+    }
+    if enforce_notes_bounds {
+        if resulting_title.contains('\n') {
+            return Err(BridgeError::InvalidInput);
+        }
+        if resulting_title.len() > MAX_NOTES_TITLE_BYTES
+            || predicted.body.len() > MAX_NOTES_BODY_BYTES
+            || predicted.mentions.len() > MAX_NOTES_MENTIONS
+        {
+            return Err(BridgeError::NotesTooLarge);
+        }
+        let projected_next_rev = current
+            .revision
+            .checked_next()
+            .map(|r| r.as_i64())
+            .unwrap_or(MAX_JS_REVISION);
+        let projected = PageContent {
+            id: id.as_str().to_owned(),
+            title: resulting_title,
+            body: predicted.body,
+            revision: (projected_next_rev <= MAX_JS_REVISION).then_some(projected_next_rev),
+            mentions: wire_mentions(&predicted.mentions),
+        };
+        if page_content_wire_bytes(&projected).is_none_or(|len| len > MAX_NOTES_PAGE_WIRE_BYTES) {
+            return Err(BridgeError::NotesTooLarge);
+        }
     }
 
     // The store re-reads and re-checks the revision inside its own write
@@ -1826,6 +2217,10 @@ pub fn run() {
             reconcile_codex_write,
             entity_reveal,
             entity_context,
+            read_entity_notes,
+            create_entity_notes,
+            reconcile_entity_notes_create,
+            save_entity_notes,
             save_page,
             create_page,
             request_window_close,
@@ -4143,6 +4538,7 @@ mod tests {
                 label: "Valdoria".into(),
                 type_id: Some(HOUSE.into()),
                 type_label: Some("House".into()),
+                page_id: None,
                 primary_page_title: None,
             }
         );
@@ -4625,5 +5021,231 @@ mod tests {
         assert!(probe_committed.finalized);
         assert_eq!(probe_committed.definition, Some(comp.definition));
         assert_eq!(probe_committed.assertion, Some(comp.assertion));
+    }
+
+    #[test]
+    fn ka3_notes_create_reconcile_fence_and_bounds() {
+        use super::{
+            create_entity_notes_active, notes_response_wire_bytes, page_content_wire_bytes,
+            read_entity_notes_active, reconcile_entity_notes_create_active,
+            save_active_with_policy, CreateEntityNotesRequest, ReconcileEntityNotesCreateRequest,
+            MAX_NOTES_PAGE_WIRE_BYTES,
+        };
+        let path =
+            std::env::temp_dir().join(format!("ka3-notes-bridge-{}.sqlite", uuid::Uuid::new_v4()));
+        let mut store = Store::create(&path, UniverseId::parse(UNIVERSE).unwrap()).unwrap();
+        let e1 = EntityId::parse(PLACE).unwrap();
+        let e2 = EntityId::parse("33333333-3333-4333-8333-333333333350").unwrap();
+        store
+            .create_entity(Entity {
+                id: e1.clone(),
+                label: "Mara Vey".into(),
+                type_id: None,
+                page_id: None,
+            })
+            .unwrap();
+        store
+            .create_entity(Entity {
+                id: e2.clone(),
+                label: "Corin Hale".into(),
+                type_id: None,
+                page_id: None,
+            })
+            .unwrap();
+
+        let mut active = Some(ActiveUniverse {
+            token: "tok-ka3".into(),
+            store,
+            cancelled_ops: std::collections::BTreeSet::new(),
+        });
+
+        // Unlinked entity returns page_id = None, too_large = false.
+        let initial = read_entity_notes_active(&active, "tok-ka3", PLACE).unwrap();
+        assert_eq!(initial.page_id, None);
+        assert!(!initial.too_large);
+        assert_eq!(
+            notes_response_wire_bytes(&initial),
+            Some(serde_json::to_vec(&initial).unwrap().len())
+        );
+
+        // Fencing before delayed create rejects original operation_id without mutating SQLite.
+        let fenced_op = "44444444-4444-4444-8444-444444444401";
+        let page_id_1 = "44444444-4444-4444-8444-444444444411";
+        let probe_absent = reconcile_entity_notes_create_active(
+            &mut active,
+            ReconcileEntityNotesCreateRequest {
+                universe_token: "tok-ka3".into(),
+                operation_id: fenced_op.into(),
+                entity_id: PLACE.into(),
+                page_id: page_id_1.into(),
+            },
+        )
+        .unwrap();
+        assert!(probe_absent.finalized);
+        assert!(probe_absent.entity_exists);
+        assert_eq!(probe_absent.entity_page_id, None);
+        assert_eq!(probe_absent.page, None);
+
+        let delayed = create_entity_notes_active(
+            &mut active,
+            CreateEntityNotesRequest {
+                universe_token: "tok-ka3".into(),
+                operation_id: fenced_op.into(),
+                entity_id: PLACE.into(),
+                page_id: page_id_1.into(),
+                title: "Mara Vey".into(),
+            },
+        );
+        assert!(matches!(delayed, Err(BridgeError::OperationCancelled)));
+
+        // Invalid title rejected before SQLite write.
+        assert!(matches!(
+            create_entity_notes_active(
+                &mut active,
+                CreateEntityNotesRequest {
+                    universe_token: "tok-ka3".into(),
+                    operation_id: "44444444-4444-4444-8444-444444444402".into(),
+                    entity_id: PLACE.into(),
+                    page_id: page_id_1.into(),
+                    title: "Line1\nLine2".into(),
+                },
+            ),
+            Err(BridgeError::InvalidInput)
+        ));
+
+        // Valid atomic creation commits and reconciles cleanly.
+        let created_op = "44444444-4444-4444-8444-444444444403";
+        let created = create_entity_notes_active(
+            &mut active,
+            CreateEntityNotesRequest {
+                universe_token: "tok-ka3".into(),
+                operation_id: created_op.into(),
+                entity_id: PLACE.into(),
+                page_id: page_id_1.into(),
+                title: "Mara Vey".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(created.entity_id, PLACE);
+        assert_eq!(created.page.id, page_id_1);
+        assert_eq!(created.page.revision, Some(0));
+
+        // Second create on same entity returns PageAlreadyAssociated.
+        assert!(matches!(
+            create_entity_notes_active(
+                &mut active,
+                CreateEntityNotesRequest {
+                    universe_token: "tok-ka3".into(),
+                    operation_id: "44444444-4444-4444-8444-444444444404".into(),
+                    entity_id: PLACE.into(),
+                    page_id: "44444444-4444-4444-8444-444444444412".into(),
+                    title: "Second".into(),
+                },
+            ),
+            Err(BridgeError::PageAlreadyAssociated)
+        ));
+
+        // Reconcile committed rev-0 page verifies initial title without loading body.
+        let probe_committed = reconcile_entity_notes_create_active(
+            &mut active,
+            ReconcileEntityNotesCreateRequest {
+                universe_token: "tok-ka3".into(),
+                operation_id: created_op.into(),
+                entity_id: PLACE.into(),
+                page_id: page_id_1.into(),
+            },
+        )
+        .unwrap();
+        assert!(probe_committed.finalized);
+        assert_eq!(probe_committed.entity_page_id.as_deref(), Some(page_id_1));
+        let page_probe = probe_committed.page.unwrap();
+        assert_eq!(page_probe.revision, Some(0));
+        assert!(page_probe.body_is_empty);
+        assert_eq!(page_probe.mention_count, 0);
+        assert_eq!(page_probe.title_if_initial.as_deref(), Some("Mara Vey"));
+
+        // Notes save rejects escaped wire overflow (1.7 MiB of '"' -> 3.4 MiB JSON > 3 MiB) without writing.
+        let quotes = "\"".repeat(1_700_000);
+        let overflow = save_active_with_policy(
+            &mut active,
+            SaveRequest {
+                universe_token: "tok-ka3".into(),
+                page_id: page_id_1.into(),
+                session_id: "sess-1".into(),
+                request_id: 1,
+                expected_revision: 0,
+                title: None,
+                edits: vec![SaveOp::Replace {
+                    start_utf16: 0,
+                    end_utf16: 0,
+                    inserted_text: quotes.clone(),
+                }],
+                expected_body: quotes.clone(),
+                expected_mentions: vec![],
+            },
+            true,
+        );
+        assert!(matches!(overflow, Err(BridgeError::NotesTooLarge)));
+        assert_eq!(
+            read_entity_notes_active(&active, "tok-ka3", PLACE)
+                .unwrap()
+                .page
+                .unwrap()
+                .revision,
+            Some(0)
+        );
+
+        // Generic Write save (enforce_notes_bounds = false) still allows it, and read_entity_notes reports too_large cleanly.
+        let write_saved = save_active_with_policy(
+            &mut active,
+            SaveRequest {
+                universe_token: "tok-ka3".into(),
+                page_id: page_id_1.into(),
+                session_id: "sess-write".into(),
+                request_id: 1,
+                expected_revision: 0,
+                title: None,
+                edits: vec![SaveOp::Replace {
+                    start_utf16: 0,
+                    end_utf16: 0,
+                    inserted_text: quotes.clone(),
+                }],
+                expected_body: quotes,
+                expected_mentions: vec![],
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(write_saved.revision, 1);
+        let read_oversized = read_entity_notes_active(&active, "tok-ka3", PLACE).unwrap();
+        assert!(read_oversized.too_large);
+        assert!(read_oversized.page.is_none());
+        assert_eq!(read_oversized.page_id.as_deref(), Some(page_id_1));
+
+        // Wire byte helper matches exact serde_json output for a loaded page with Unicode and escapes.
+        let loaded_dto = read_entity_notes_active(&active, "tok-ka3", e2.as_str()).unwrap();
+        assert_eq!(
+            notes_response_wire_bytes(&loaded_dto),
+            Some(serde_json::to_vec(&loaded_dto).unwrap().len())
+        );
+        let sample_page = super::PageContent {
+            id: page_id_1.into(),
+            title: "Quote \"title\" áéíóú 📚".into(),
+            body: "Line 1\nLine \"2\" \\ slash".into(),
+            revision: Some(42),
+            mentions: vec![WireMention {
+                id: "44444444-4444-4444-8444-444444444499".into(),
+                entity_id: PLACE.into(),
+                start_utf16: 0,
+                end_utf16: 4,
+            }],
+        };
+        assert_eq!(
+            page_content_wire_bytes(&sample_page),
+            Some(serde_json::to_vec(&sample_page).unwrap().len())
+        );
+        assert!(page_content_wire_bytes(&sample_page).unwrap() <= MAX_NOTES_PAGE_WIRE_BYTES);
+
+        let _ = std::fs::remove_file(&path);
     }
 }

@@ -352,3 +352,52 @@ approved C0 memo on #51, and `DEC-006`.
 - Non-goals preserved: no schema/exchange bump (`v3`), no new dependencies, no
   editing/deleting existing facts or canon changes, no archive/restore, no KA3
   notes, no Write inline authoring, and no real-data safety/backup claim.
+
+## PA-I8/KA3-A Narrative Notes (issue #55)
+
+Approved scope: prose-first freeform narrative notes associated with Codex
+entities via schema-v3 `Entity.page_id`, edited in place inside Codex above
+structured knowledge (`Facts`) with exclusive `PageId` draft ownership,
+atomic page association, and bounded inline read/write parity. Sources:
+authorized issue #55, approved C0 decision on #54, and `DEC-007`.
+
+- Core store & bounds: `CodexEntitySummary` exposes validated `page_id:
+  Option<PageId>`. `Store::create_entity_page` atomically inserts a new page
+  and conditionally updates `entities.page_id` where `page_id IS NULL` inside
+  one `IMMEDIATE` transaction, rolling back on missing entity, existing
+  association (`EntityAlreadyHasPage`), `DuplicateId`, or orphan mentions.
+  `Store::entity_page_notes` runs in one deferred read transaction independent
+  of `entity_context`, returns exact `linked_entity_count` and up to
+  `MAX_NOTES_SHARED_EXAMPLES = 5` bounded co-linked entity examples, and
+  prechecks `MAX_NOTES_TITLE_BYTES = 1_024`, `MAX_NOTES_BODY_BYTES = 2 MiB`,
+  and `MAX_NOTES_MENTIONS = 2_000` before materializing oversized payloads
+  (`NotesPageData::TooLarge`, never silently truncated).
+  `Store::probe_entity_page` reads bounded scalar/PK metadata without loading
+  page bodies or mention lists.
+- Bridge & reconciliation: token-scoped `read_entity_notes`,
+  `create_entity_notes`, `reconcile_entity_notes_create`, and
+  `save_entity_notes` enforce `MAX_NOTES_WIRE_BYTES = 3 MiB` on reads and
+  `MAX_NOTES_PAGE_WIRE_BYTES = 3 MiB - 64 KiB` on Codex-authored saves (while
+  leaving Write's `save_page` unchanged). `create_entity_notes` and
+  `reconcile_entity_notes_create` share KA2's `ActiveUniverse.cancelled_ops`
+  session fence so finalized absence proves delayed original requests cannot
+  commit later in the session.
+- Exclusive draft authority & staged guards: Codex renders notes in reading
+  mode by default (preserving `.entity-mention` underlines and disclosing
+  shared/Write documents), creates/attaches on explicit `Start notes` (initial
+  title derived from `entity.label` if valid single-line `<= 1,024` UTF-8
+  bytes, else `"Notes"`, independent of `entity.label`), and edits via
+  CodeMirror 6 + `SaveState` + `mentionHistory` (preserving existing mentions,
+  Undo/Redo, and D1 drop notices). Dirty Write on Page A + Codex notes on Page
+  B preserve Write's exact draft/selection/scroll/Undo; dirty Write on Page A
+  blocks Codex edit on Page A (`Switch to Write`); clean Write on Page A
+  destroys its live `EditorView` and `SaveState` on transfer and reloads
+  canonical state before re-enabling Write edits (staying read-only with retry
+  on reload failure). Multi-draft leave, close, and universe-switch guards
+  stage discards until all required guards and transitions succeed. Notes and
+  `entity_context` load and fail independently (`context_too_large` never
+  blocks notes; KA2 fact refreshes never unmount an active notes editor).
+- Non-goals preserved: no schema/exchange bump (`v3`), no new dependencies, no
+  Connect authoring inside Codex, no detach/reassign/delete, no automatic
+  extraction/canonization, no UX-C0 redesign, and no durable crash-recovery
+  claim.

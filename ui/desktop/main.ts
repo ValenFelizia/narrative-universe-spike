@@ -13,8 +13,14 @@ import {
   type CodexEntityEntry,
   type CodexIndex,
   type CreateDefinitionWithAssertionResponse,
+  type CreateEntityNotesRequest,
+  type EntityNotesCreated,
+  type EntityNotesResponse,
+  type NotesGuardDescriptor,
   type PersistedAssertion,
   type ReconcileCodexWriteResponse,
+  type ReconcileEntityNotesCreateRequest,
+  type ReconcileEntityNotesCreateResponse,
   type TypeIndexEntry,
 } from "./codex.ts";
 
@@ -45,15 +51,18 @@ export function initDesktop(invokeCommand: typeof invoke): { requestClose: (toke
   const verifyButton = document.querySelector<HTMLButtonElement>("#verify")!;
   const saveStatus = document.querySelector<HTMLElement>("#save-status")!;
   const dialog = document.querySelector<HTMLDialogElement>("#guard")!;
+  const guardMessage = document.querySelector<HTMLElement>("#guard-message")!;
   const keep = document.querySelector<HTMLButtonElement>("#continue")!;
   const saveProceed = document.querySelector<HTMLButtonElement>("#save-proceed")!;
   const discard = document.querySelector<HTMLButtonElement>("#discard")!;
   const codexCloseDialog = document.querySelector<HTMLDialogElement>("#codex-close-guard")!;
+  const codexCloseTitle = document.querySelector<HTMLElement>("#codex-close-guard-title")!;
   const codexCloseText = document.querySelector<HTMLElement>("#codex-close-guard-text")!;
   const codexCloseStay = document.querySelector<HTMLButtonElement>("#codex-close-stay")!;
   const codexCloseLeave = document.querySelector<HTMLButtonElement>("#codex-close-leave")!;
   const library = document.querySelector<HTMLElement>("#library")!;
   const toggleLibrary = document.querySelector<HTMLButtonElement>("#library-toggle")!;
+  const backToCodex = document.querySelector<HTMLButtonElement>("#back-to-codex")!;
   const contextName = document.querySelector<HTMLElement>("#context-name")!;
   const windowUniverse = document.querySelector<HTMLElement>("#window-universe")!;
   let writingFocus: "title" | "body" | null = null;
@@ -86,15 +95,209 @@ export function initDesktop(invokeCommand: typeof invoke): { requestClose: (toke
   let verifying = false;
   let pendingCreate: {token: string; id: string} | null = null;
   let pages: PageIndexEntry[] = [];
+  let writeNeedsReload = false;
+  let returnToCodexLabel: string | null = null;
   // An empty stored title is valid. Only its labels fall back; the title itself is never rewritten.
   const displayTitle = (value: string): string => value || "Untitled document";
+
+  function hasUnsavedWrite(): boolean {
+    return !!session && (isDirty(session) || !!session.inFlight || session.status !== "clean" || uncertain);
+  }
+
+  async function promptGuardDialog(opts: {
+    message: string;
+    saveDisabled: boolean;
+    discardDisabled: boolean;
+  }): Promise<"keep" | "save" | "discard"> {
+    deciding = true;
+    paint();
+    guardMessage.textContent = opts.message;
+    saveProceed.disabled = opts.saveDisabled;
+    discard.disabled = opts.discardDisabled;
+    try {
+      return await new Promise<"keep" | "save" | "discard">(resolve => {
+        const done = (value: "keep" | "save" | "discard") => {
+          dialog.close();
+          resolve(value);
+        };
+        keep.onclick = () => done("keep");
+        saveProceed.onclick = () => done("save");
+        discard.onclick = () => done("discard");
+        dialog.oncancel = event => {
+          event.preventDefault();
+          done("keep");
+        };
+        dialog.showModal();
+        keep.focus();
+      });
+    } finally {
+      deciding = false;
+      paint();
+    }
+  }
+
+  function inspectWritePage(pageId: string): "none" | "clean" | "held" {
+    if (!session || session.pageId !== pageId) return "none";
+    return hasUnsavedWrite() ? "held" : "clean";
+  }
+
+  function releaseCleanWritePage(pageId: string): void {
+    if (!session || session.pageId !== pageId || hasUnsavedWrite()) return;
+    // Destroy the live Write editor and SaveState so Codex holds sole authority
+    // for this PageId. Write reloads canonical state before re-enabling edits.
+    clearPage();
+    writeNeedsReload = true;
+    title.hidden = false;
+    titleInput.hidden = true;
+    body.textContent = "This document was edited in Codex. Reloading the latest saved copy when you return to Write.";
+  }
+
+  function notifyPagesChanged(page: { id: string; title: string }, created: boolean): void {
+    if (created) {
+      if (!pages.some(p => p.id === page.id)) {
+        pages.push({ id: page.id, title: page.title });
+      }
+    } else {
+      pages = pages.map(p => (p.id === page.id ? { ...p, title: page.title } : p));
+    }
+    renderPages();
+  }
+
+  function renderWriteReloadFailure(pageId: string): void {
+    clearPage();
+    title.hidden = false;
+    titleInput.hidden = true;
+    saveStatus.textContent = "Could not reload the latest saved copy of this document. Editing is disabled until reload succeeds.";
+    body.replaceChildren();
+    const msg = document.createElement("p");
+    msg.textContent = "This document could not be reloaded after editing in Codex. Editing remains disabled to prevent stale saves.";
+    const retry = document.createElement("button");
+    retry.id = "write-retry-reload";
+    retry.type = "button";
+    retry.textContent = "Retry loading document";
+    retry.addEventListener("click", () => {
+      void reloadHandedOffWritePage(pageId);
+    });
+    body.append(msg, retry);
+  }
+
+  async function reloadHandedOffWritePage(pageId: string): Promise<void> {
+    if (!universeToken || !writeNeedsReload || selectedPageId !== pageId) return;
+    const ok = await selectPage(pageId, false);
+    if (ok) {
+      writeNeedsReload = false;
+    } else if (selectedPageId === pageId && writeNeedsReload) {
+      renderWriteReloadFailure(pageId);
+    }
+  }
 
   const codex = createCodexController({
     root: codexWorkspace,
     activeToken: () => universeToken,
     isCodexActive: () => mode === "codex",
+    isExternalTransitioning: () => transitioning || deciding || loading,
     loadIndex: token => invokeCommand<CodexIndex>("codex_index", { universeToken: token }),
     loadContext: (token, entityId) => invokeCommand<EntityContext>("entity_context", { universeToken: token, entityId }),
+    loadNotes: (token, entityId) => invokeCommand<EntityNotesResponse>("read_entity_notes", { universeToken: token, entityId }),
+    createNotes: (request: CreateEntityNotesRequest) =>
+      invokeCommand<EntityNotesCreated>("create_entity_notes", { request }),
+    reconcileNotesCreate: (request: ReconcileEntityNotesCreateRequest) =>
+      invokeCommand<ReconcileEntityNotesCreateResponse>("reconcile_entity_notes_create", { request }),
+    saveNotesPage: request => invokeCommand<SaveResponse>("save_entity_notes", { request }),
+    readPage: (token, pageId) => invokeCommand<PageContent>("read_page", { pageId, universeToken: token }),
+    inspectWritePage,
+    releaseCleanWritePage,
+    requestSwitchToWritePage: async (pageId: string, entityLabel: string) => {
+      if (loading || deciding || transitioning || verifying || !!saving || codex.isBusy()) return;
+      transitioning = true;
+      paint();
+      try {
+        // Stage Codex notes leave guard first if Codex notes are dirty/unresolved.
+        let discardCodex = false;
+        const notesDesc = codex.notesGuardDescriptor();
+        if (notesDesc) {
+          const choice = await promptGuardDialog({
+            message: `Codex notes "${notesDesc.label}" have unsaved changes. Discard loses this draft. What would you like to do?`,
+            saveDisabled: notesDesc.saveDisabled,
+            discardDisabled: notesDesc.discardDisabled,
+          });
+          if (choice === "keep") return;
+          if (choice === "save") {
+            if (!(await codex.saveNotes(true))) return;
+          } else {
+            discardCodex = true;
+          }
+        }
+        // If Write holds an unrelated dirty draft (different pageId), stage Write guard before committing any discard.
+        const switchingWriteTarget = selectedPageId !== pageId;
+        if (switchingWriteTarget && hasUnsavedWrite()) {
+          const writeChoice = await promptGuardDialog({
+            message: `Write document "${displayTitle(session!.draftTitle)}" has unsaved changes, including any entity links. Discard loses this structured draft. What would you like to do?`,
+            saveDisabled: !!session!.inFlight || ["stale", "busy", "error"].includes(session!.status),
+            discardDisabled: !!session!.inFlight || uncertain,
+          });
+          if (writeChoice === "keep") return;
+          if (writeChoice === "save") {
+            if (!(await save(true))) return;
+          }
+        }
+        // Prepare target page via read-only IPC BEFORE releasing Codex authority
+        // or constructing Write's replacement SaveState/EditorView.
+        let preparedPage: PageContent | null = null;
+        if (selectedPageId !== pageId || writeNeedsReload) {
+          const tokenAtStart = universeToken;
+          const requestVersion = ++version;
+          loading = true;
+          paint();
+          try {
+            const loaded = await invokeCommand<PageContent>("read_page", {
+              pageId,
+              universeToken: tokenAtStart,
+            });
+            if (requestVersion !== version || universeToken !== tokenAtStart || loaded.id !== pageId) {
+              return;
+            }
+            preparedPage = loaded;
+          } catch {
+            if (!discardCodex && selectedPageId === pageId && writeNeedsReload) {
+              codex.closeCleanNotesEditor();
+              returnToCodexLabel = entityLabel;
+              applyModeSwitchToWrite();
+              renderWriteReloadFailure(pageId);
+            } else {
+              const msg = "The target document could not be read. Your current draft is preserved.";
+              status.textContent = msg;
+              codex.showNotesNotice(msg);
+            }
+            return;
+          } finally {
+            if (requestVersion === version) loading = false;
+            paint();
+          }
+        }
+        // Release Codex authority FIRST so two live SaveStates never coexist
+        // for the same PageId, then mount the prepared Write page.
+        if (discardCodex) codex.commitDiscardNotes();
+        else codex.closeCleanNotesEditor();
+
+        if (preparedPage) {
+          mountWritePage(preparedPage);
+        }
+
+        returnToCodexLabel = entityLabel;
+        applyModeSwitchToWrite();
+      } finally {
+        transitioning = false;
+        paint();
+      }
+    },
+    promptNotesGuard: async (desc: NotesGuardDescriptor) =>
+      promptGuardDialog({
+        message: `Codex notes "${desc.label}" have unsaved changes. Discard loses this draft. What would you like to do?`,
+        saveDisabled: desc.saveDisabled,
+        discardDisabled: desc.discardDisabled,
+      }),
+    notifyPagesChanged,
     createType: (token, typeId, label) => invokeCommand<TypeIndexEntry>("create_entity_type", { typeId, label, universeToken: token }),
     createEntity: (token, entityId, label, typeId) => invokeCommand<CodexEntityEntry>("create_entity", { entityId, label, typeId, universeToken: token }),
     createDefinition: request => invokeCommand("create_definition", { request }),
@@ -112,13 +315,61 @@ export function initDesktop(invokeCommand: typeof invoke): { requestClose: (toke
     entities: token => invokeCommand<EntitySummary[]>("entity_index", {universeToken: token}),
     message: text => { saveStatus.textContent = text; }, host: pane});
 
-  function setMode(next: "write" | "codex"): void {
+  function applyModeSwitchToWrite(): void {
+    mode = "write";
+    codex.deactivate();
+    codexWorkspace.hidden = true;
+    appShell.hidden = false;
+    saveControls.hidden = false;
+    toggleLibrary.disabled = false;
+    modeWrite.setAttribute("aria-pressed", "true");
+    modeCodex.setAttribute("aria-pressed", "false");
+    if (returnToCodexLabel) {
+      backToCodex.textContent = `← Back to ${returnToCodexLabel}`;
+      backToCodex.hidden = false;
+    } else {
+      backToCodex.hidden = true;
+    }
+    contextName.textContent = session
+      ? displayTitle(session.draftTitle)
+      : selectedPageId
+        ? displayTitle(title.textContent ?? "")
+        : "No document selected";
+    if (editor) {
+      editor.requestMeasure();
+    }
+    if (writeScroll) {
+      pane.scrollTop = writeScroll.paneTop;
+      pane.scrollLeft = writeScroll.paneLeft;
+      if (editor) {
+        editor.scrollDOM.scrollTop = writeScroll.editorTop;
+        editor.scrollDOM.scrollLeft = writeScroll.editorLeft;
+      }
+    }
+    paint();
+    // Refresh Write document list quietly without disturbing active Write state.
+    if (universeToken) {
+      const token = universeToken;
+      void invokeCommand<PageIndexEntry[]>("page_index", { universeToken: token })
+        .then(freshPages => {
+          if (universeToken === token && Array.isArray(freshPages)) {
+            pages = freshPages;
+            renderPages();
+          }
+        })
+        .catch(() => { /* Keep current page list if refresh fails. */ });
+    }
+  }
+
+  async function setMode(next: "write" | "codex"): Promise<void> {
     if (next === mode) return;
     if (next === "codex" && !universeToken) return;
     if (loading || deciding || transitioning || verifying || !!saving) return;
     if (mode === "codex" && codex.isBusy()) return;
-    mode = next;
-    if (mode === "codex") {
+    if (next === "codex") {
+      mode = "codex";
+      returnToCodexLabel = null;
+      backToCodex.hidden = true;
       writeScroll = {
         paneTop: pane.scrollTop,
         paneLeft: pane.scrollLeft,
@@ -135,37 +386,45 @@ export function initDesktop(invokeCommand: typeof invoke): { requestClose: (toke
       paint();
       void codex.activate(universeToken);
     } else {
-      codex.deactivate();
-      codexWorkspace.hidden = true;
-      appShell.hidden = false;
-      saveControls.hidden = false;
-      toggleLibrary.disabled = false;
-      modeWrite.setAttribute("aria-pressed", "true");
-      modeCodex.setAttribute("aria-pressed", "false");
-      contextName.textContent = session
-        ? displayTitle(session.draftTitle)
-        : selectedPageId
-          ? displayTitle(title.textContent ?? "")
-          : "No document selected";
-      if (editor) {
-        editor.requestMeasure();
-      }
-      if (writeScroll) {
-        pane.scrollTop = writeScroll.paneTop;
-        pane.scrollLeft = writeScroll.paneLeft;
-        if (editor) {
-          editor.scrollDOM.scrollTop = writeScroll.editorTop;
-          editor.scrollDOM.scrollLeft = writeScroll.editorLeft;
+      // Guard leaving Codex while Codex notes are dirty/unresolved.
+      const notesDesc = codex.notesGuardDescriptor();
+      if (notesDesc) {
+        transitioning = true;
+        paint();
+        try {
+          const choice = await promptGuardDialog({
+            message: `Codex notes "${notesDesc.label}" have unsaved changes. Discard loses this draft. What would you like to do?`,
+            saveDisabled: notesDesc.saveDisabled,
+            discardDisabled: notesDesc.discardDisabled,
+          });
+          if (choice === "keep") return;
+          if (choice === "save") {
+            if (!(await codex.saveNotes(true))) return;
+            codex.closeCleanNotesEditor();
+          } else {
+            codex.commitDiscardNotes();
+          }
+        } finally {
+          transitioning = false;
+          paint();
         }
+      } else {
+        codex.closeCleanNotesEditor();
       }
-      paint();
+      returnToCodexLabel = null;
+      applyModeSwitchToWrite();
+      if (writeNeedsReload && selectedPageId) {
+        void reloadHandedOffWritePage(selectedPageId);
+      }
     }
   }
-  modeWrite.addEventListener("click", () => setMode("write"));
-  modeCodex.addEventListener("click", () => setMode("codex"));
+  modeWrite.addEventListener("click", () => void setMode("write"));
+  modeCodex.addEventListener("click", () => void setMode("codex"));
+  backToCodex.addEventListener("click", () => void setMode("codex"));
 
   function paint(): void {
     connect.refresh();
+    codex.syncExternalTransition();
     const busyAsync = loading || deciding || transitioning || verifying || !!saving;
     modeWrite.disabled = busyAsync;
     modeCodex.disabled = !universeToken || busyAsync;
@@ -248,61 +507,119 @@ export function initDesktop(invokeCommand: typeof invoke): { requestClose: (toke
 
   async function mayLeave(): Promise<boolean> {
     if (deciding || loading || saving || verifying) return false;
-    if (!session || (!isDirty(session) && !session.inFlight && session.status === "clean")) return true;
-    deciding = true;
-    saveProceed.disabled = !!session.inFlight || ["stale", "busy", "error"].includes(session.status);
-    discard.disabled = !!session.inFlight || uncertain;
-    const choice = await new Promise<"keep" | "save" | "discard">(resolve => {
-      const done = (value: "keep" | "save" | "discard") => { dialog.close(); resolve(value); };
-      keep.onclick = () => done("keep"); saveProceed.onclick = () => done("save"); discard.onclick = () => done("discard");
-      dialog.oncancel = event => { event.preventDefault(); done("keep"); };
-      dialog.showModal(); keep.focus();
+    if (!hasUnsavedWrite()) return true;
+    const choice = await promptGuardDialog({
+      message: `Write document "${displayTitle(session!.draftTitle)}" has unsaved changes, including any entity links. Discard loses this structured draft. Copying text does not include links. What would you like to do?`,
+      saveDisabled: !!session!.inFlight || ["stale", "busy", "error"].includes(session!.status),
+      discardDisabled: !!session!.inFlight || uncertain,
     });
-    let result = choice === "discard";
-    if (choice === "save") result = await save(true);
-    deciding = false;
-    return result;
+    if (choice === "discard") return true;
+    if (choice === "save") return await save(true);
+    return false;
+  }
+
+  /**
+   * Stages leave guards across both Codex notes and Write (plus optional
+   * unresolved-creation warnings) so discarding the first draft is never
+   * committed if a later guard or target operation is cancelled or fails.
+   */
+  async function stageExitAllGuards(includeUnresolvedWarning: boolean): Promise<{
+    ok: boolean;
+    commitDiscards: () => void;
+  }> {
+    if (deciding || loading || saving || verifying) {
+      return { ok: false, commitDiscards: () => {} };
+    }
+    let discardCodex = false;
+    const notesDesc = codex.notesGuardDescriptor();
+    if (notesDesc) {
+      const choice = await promptGuardDialog({
+        message: `Codex notes "${notesDesc.label}" have unsaved changes. Discard loses this draft. What would you like to do?`,
+        saveDisabled: notesDesc.saveDisabled,
+        discardDisabled: notesDesc.discardDisabled,
+      });
+      if (choice === "keep") return { ok: false, commitDiscards: () => {} };
+      if (choice === "save") {
+        if (!(await codex.saveNotes(true))) return { ok: false, commitDiscards: () => {} };
+      } else {
+        discardCodex = true;
+      }
+    }
+    if (hasUnsavedWrite()) {
+      const choice = await promptGuardDialog({
+        message: `Write document "${displayTitle(session!.draftTitle)}" has unsaved changes, including any entity links. Discard loses this structured draft. Copying text does not include links. What would you like to do?`,
+        saveDisabled: !!session!.inFlight || ["stale", "busy", "error"].includes(session!.status),
+        discardDisabled: !!session!.inFlight || uncertain,
+      });
+      if (choice === "keep") return { ok: false, commitDiscards: () => {} };
+      if (choice === "save") {
+        if (!(await save(true))) return { ok: false, commitDiscards: () => {} };
+      }
+    }
+    if (includeUnresolvedWarning) {
+      if (codex.hasInFlightWrite()) return { ok: false, commitDiscards: () => {} };
+      const warning = codex.unresolvedCloseWarning();
+      if (warning && !(await confirmUnresolvedCodexClose(warning))) {
+        return { ok: false, commitDiscards: () => {} };
+      }
+    }
+    return {
+      ok: true,
+      commitDiscards: () => {
+        if (discardCodex) codex.commitDiscardNotes();
+      },
+    };
   }
 
   function clearPage(): void { editor?.destroy(); editor = null; session = null; uncertain = false; body.replaceChildren(); saveStatus.textContent = ""; paint(); }
 
-  async function selectPage(id: string, guarded = true): Promise<void> {
+  function mountWritePage(page: PageContent): void {
+    clearPage();
+    writeNeedsReload = false;
+    selectedPageId = page.id; if (mode === "write") contextName.textContent = displayTitle(page.title);
+    title.textContent = page.title; titleInput.value = page.title; titleInput.hidden = false; title.hidden = true;
+    pane.scrollTop = 0;
+    for (const button of list.querySelectorAll<HTMLButtonElement>("button")) button.setAttribute("aria-current", String(button.dataset.pageId === selectedPageId));
+    const decision = decideEditing(page.body, page.mentions.length);
+    const titleDecision = decideEditing(page.title, 0);
+    if (!decision.editable || !titleDecision.editable || page.title.includes("\n") || page.revision === null || page.revision >= MAX_SUPPORTED_REVISION) {
+      title.hidden = false; titleInput.hidden = true;
+      body.textContent = page.body;
+      saveStatus.textContent = page.title.includes("\n") ? "This page title contains line breaks and is read-only." : !decision.editable ? ({carriage_return:"This page contains carriage returns and is read-only.", nul:"This page contains NUL and is read-only.", unpaired_surrogate:"This page contains unsupported text and is read-only."})[decision.reason] : !titleDecision.editable ? "This page title contains unsupported text and is read-only." : "This page revision is not editable.";
+    } else {
+      session = openSession({sessionId: crypto.randomUUID(), pageId: page.id, doc: page.body, title: page.title, revision: page.revision, mentions: page.mentions});
+      editor = new EditorView({parent: body, state: EditorState.create({doc: page.body, extensions: [mentionHistory(page.mentions), connect.extensions, history(), keymap.of([...defaultKeymap, ...historyKeymap]), EditorView.lineWrapping, editability.of([])]}), dispatchTransactions(transactions, view) {
+        if (!session || (transactions.some(transaction => transaction.docChanged || mentionEffects(transaction).length > 0) && (loading || deciding || transitioning || session.baseRevision >= MAX_SUPPORTED_REVISION))) return;
+        let next = session;
+        try { for (const transaction of transactions) next = recordTransaction(next, transaction); }
+        catch { saveStatus.textContent = "This edit is not supported; the draft was not changed."; return; }
+        session = next; view.update(transactions); paint();
+      }});
+      paint();
+    }
+    status.textContent = "";
+    if (mode === "write" && narrow()) { setLibrary(false, false); if (editor) editor.focus(); else toggleLibrary.focus(); }
+  }
+
+  async function selectPage(id: string, guarded = true): Promise<boolean> {
     if (guarded) {
-      if (transitioning) return;
+      if (transitioning) return false;
       transitioning = true;
       paint();
-      if (!(await mayLeave())) { transitioning = false; paint(); return; }
+      if (!(await mayLeave())) { transitioning = false; paint(); return false; }
     }
     const requestVersion = ++version;
     loading = true;
+    paint();
     try {
       const page = await invokeCommand<PageContent>("read_page", {pageId: id, universeToken});
-      if (requestVersion !== version) return;
-      clearPage();
-      selectedPageId = page.id; if (mode === "write") contextName.textContent = displayTitle(page.title);
-      title.textContent = page.title; titleInput.value = page.title; titleInput.hidden = false; title.hidden = true;
-      pane.scrollTop = 0;
-      for (const button of list.querySelectorAll<HTMLButtonElement>("button")) button.setAttribute("aria-current", String(button.dataset.pageId === selectedPageId));
-      const decision = decideEditing(page.body, page.mentions.length);
-      const titleDecision = decideEditing(page.title, 0);
-      if (!decision.editable || !titleDecision.editable || page.title.includes("\n") || page.revision === null || page.revision >= MAX_SUPPORTED_REVISION) {
-        title.hidden = false; titleInput.hidden = true;
-        body.textContent = page.body;
-        saveStatus.textContent = page.title.includes("\n") ? "This page title contains line breaks and is read-only." : !decision.editable ? ({carriage_return:"This page contains carriage returns and is read-only.", nul:"This page contains NUL and is read-only.", unpaired_surrogate:"This page contains unsupported text and is read-only."})[decision.reason] : !titleDecision.editable ? "This page title contains unsupported text and is read-only." : "This page revision is not editable.";
-      } else {
-        session = openSession({sessionId: crypto.randomUUID(), pageId: page.id, doc: page.body, title: page.title, revision: page.revision, mentions: page.mentions});
-        editor = new EditorView({parent: body, state: EditorState.create({doc: page.body, extensions: [mentionHistory(page.mentions), connect.extensions, history(), keymap.of([...defaultKeymap, ...historyKeymap]), EditorView.lineWrapping, editability.of([])]}), dispatchTransactions(transactions, view) {
-          if (!session || (transactions.some(transaction => transaction.docChanged || mentionEffects(transaction).length > 0) && (loading || deciding || transitioning || session.baseRevision >= MAX_SUPPORTED_REVISION))) return;
-          let next = session;
-          try { for (const transaction of transactions) next = recordTransaction(next, transaction); }
-          catch { saveStatus.textContent = "This edit is not supported; the draft was not changed."; return; }
-          session = next; view.update(transactions); paint();
-        }});
-        paint();
-      }
-      status.textContent = "";
-      if (mode === "write" && narrow()) { setLibrary(false, false); if (editor) editor.focus(); else toggleLibrary.focus(); }
-    } catch { if (requestVersion === version) status.textContent = "The page could not be read. Your current draft is preserved."; }
+      if (requestVersion !== version) return false;
+      mountWritePage(page);
+      return true;
+    } catch {
+      if (requestVersion === version) status.textContent = "The page could not be read. Your current draft is preserved.";
+      return false;
+    }
     finally { if (requestVersion === version) loading = false; if (guarded) transitioning = false; paint(); }
   }
 
@@ -355,29 +672,67 @@ export function initDesktop(invokeCommand: typeof invoke): { requestClose: (toke
 
   form.addEventListener("submit", async event => {
     event.preventDefault();
-    if (transitioning) return;
+    if (transitioning || codex.isBusy()) return;
     transitioning = true;
     paint();
-    if (!(await mayLeave())) { transitioning = false; paint(); return; }
+    const staged = await stageExitAllGuards(false);
+    if (!staged.ok) { transitioning = false; paint(); return; }
+    const notesSwitchWarning = codex.unresolvedNotesSwitchWarning();
+    if (notesSwitchWarning && !(await confirmUnresolvedCodexClose(notesSwitchWarning, "Unresolved notes creation", "Switch universe anyway"))) {
+      transitioning = false;
+      paint();
+      return;
+    }
+    const hadUnresolvedPrior = codex.unresolvedCloseWarning() !== null;
     const path = input.value;
     loading = true; ++version;
+    paint();
     try {
       const opened = await invokeCommand<OpenedUniverse>("open_universe", {databasePath: path});
+      staged.commitDiscards();
       universeToken = opened.token; pendingCreate = null; pages = opened.pages;
-      selectedPageId = null;
+      selectedPageId = null; writeNeedsReload = false; returnToCodexLabel = null; backToCodex.hidden = true;
+      const resetDisclosure = hadUnresolvedPrior
+        ? "Switched universe. Unverified Codex write state from the previous session was cleared without durable recovery."
+        : undefined;
       codex.resetForUniverse(universeToken);
-      if (mode === "codex") void codex.activate(universeToken);
+      if (mode === "codex") void codex.activate(universeToken, resetDisclosure);
       clearPage(); renderPages();
       name.textContent = path.split(/[\\/]/).at(-1) || path; windowUniverse.textContent = ` · ${name.textContent}`;
       if (pages.length) { loading = false; await selectPage(pages[0]!.id, false); }
       else { title.hidden = false; titleInput.hidden = true; if (mode === "write") contextName.textContent = "No document selected"; title.textContent = "No document selected"; body.textContent = "This universe has no pages."; }
+      if (resetDisclosure && !status.textContent) status.textContent = resetDisclosure;
     } catch { status.textContent = "The universe could not be opened."; }
     finally { loading = false; transitioning = false; paint(); }
   });
   saveButton.addEventListener("click", () => void save());
   verifyButton.addEventListener("click", () => void verifyBusy());
-  document.addEventListener("keydown", event => { if (mode === "write" && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") { event.preventDefault(); void save(); } });
-  async function confirmUnresolvedCodexClose(warning: string): Promise<boolean> {
+  document.addEventListener("keydown", event => {
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
+      if (mode === "write") {
+        event.preventDefault();
+        void save();
+      } else if (
+        mode === "codex" &&
+        !deciding &&
+        !transitioning &&
+        !loading &&
+        !dialog.open &&
+        !codexCloseDialog.open &&
+        !codex.isBusy() &&
+        codex.handleCtrlS()
+      ) {
+        event.preventDefault();
+      }
+    }
+  });
+  async function confirmUnresolvedCodexClose(
+    warning: string,
+    heading = "Unresolved Codex write",
+    leaveLabel = "Close anyway",
+  ): Promise<boolean> {
+    codexCloseTitle.textContent = heading;
+    codexCloseLeave.textContent = leaveLabel;
     codexCloseText.textContent = warning;
     return new Promise<boolean>(resolve => {
       let settled = false;
@@ -401,14 +756,15 @@ export function initDesktop(invokeCommand: typeof invoke): { requestClose: (toke
   }
 
   return {requestClose: (token: string) => { void (async () => {
-    if (transitioning || codex.hasInFlightWrite()) {
+    if (transitioning || codex.isBusy()) {
       await invokeCommand("cancel_close", {token});
       return;
     }
     transitioning = true;
     paint();
     try {
-      if (!(await mayLeave())) {
+      const staged = await stageExitAllGuards(true);
+      if (!staged.ok) {
         await invokeCommand("cancel_close", {token});
         return;
       }
@@ -416,12 +772,13 @@ export function initDesktop(invokeCommand: typeof invoke): { requestClose: (toke
         await invokeCommand("cancel_close", {token});
         return;
       }
-      const warning = codex.unresolvedCloseWarning();
-      if (warning && !(await confirmUnresolvedCodexClose(warning))) {
-        await invokeCommand("cancel_close", {token});
-        return;
+      // Do not destroy in-memory drafts before native close_window succeeds:
+      // if close_window rejects and the window stays alive, drafts survive.
+      try {
+        await invokeCommand("close_window", {token});
+      } catch {
+        /* Window remained alive; preserve staged uncommitted drafts. */
       }
-      await invokeCommand("close_window", {token});
     } finally { transitioning = false; paint(); }
   })(); }};
 }

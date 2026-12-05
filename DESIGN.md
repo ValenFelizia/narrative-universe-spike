@@ -341,3 +341,25 @@ knowledge authoring inside Codex using compact native `<dialog>` modals:
   Uncertain writes share the KA1/KA2 write lock until `Verify write` reconciles
   by primary key; partial or mismatched records surface a non-destructive
   integrity-anomaly warning and keep writes locked for the session.
+
+## PA-I8/KA3-A Narrative Notes exception (issue #55)
+
+The Write-only restriction, permanent-right-pane ban, and KA1/KA2 Codex
+editorial hierarchy remain in force. PA-I8/KA3-A explicitly authorizes
+prose-first narrative notes inside the Codex entry above `Facts`:
+
+- **Editorial article composition:** Notes render directly on the `#17191C`
+  Codex entry canvas (`Source Serif 4`, `18 px / 1.65`, `max-width: 720 px`)
+  separated from `Facts` by a quiet `#2b2e34` hairline divider. Reading mode
+  is the default while browsing; `Start notes` / `Edit notes` mount a seamless,
+  borderless CodeMirror 6 editor with an independently editable `Document
+  title`, quiet `Save notes` / `Done` / `Open in Write` controls, and dotted
+  `.entity-mention` underlines.
+- **Honest document identity & sharing:** Every linked notes view identifies
+  its actual document title as the same Write document and discloses shared
+  documents (`Shared document, also linked to N other entities`) without
+  silently reclassifying or detaching legacy pages.
+- **Independent drafts & safe return:** `Open in Write` provides a quiet
+  `← Back to <Entity>` return control in `.context-strip`. Staged leave guards
+  name each affected document and preserve uncommitted drafts whenever any
+  guard or transition is cancelled or fails.

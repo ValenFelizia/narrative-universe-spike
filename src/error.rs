@@ -70,6 +70,8 @@ pub enum ValidationReason {
     ArchivedDefinition,
     InputTooLarge,
     ContextTooLarge,
+    NotesTooLarge,
+    EntityAlreadyHasPage,
     InvalidTextRange,
     InvalidMentionRange,
     SplitScalar,
